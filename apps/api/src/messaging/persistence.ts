@@ -180,7 +180,11 @@ async function write(
       mediaMimeType: media?.mimeType ?? null,
       mediaSize: media?.size ?? null,
       // A copy born past its deadline keeps no content, the file name included.
-      mediaFileName: alreadyExpired ? null : (media?.fileName ?? null),
+      /*
+       * The file name is content too: kept only alongside a downloadable
+       * descriptor, never under retention 0 or on a copy born expired.
+       */
+      mediaFileName: mediaRef ? (media?.fileName ?? null) : null,
       mediaSha256: media?.sha256 ?? null,
       contentExpiresAt: decision.contentExpiresAt,
       contentPurgedAt: alreadyExpired ? born : null,
@@ -438,7 +442,8 @@ async function purgeDerivedCopies(db: Database, limit: number): Promise<number> 
     WHERE d.id IN (
       SELECT w.id FROM webhook_deliveries w
       JOIN orgs o ON o.id = w.org_id
-      WHERE w.status IN ('pending', 'retrying')
+      -- 'delivering' too: a row stuck mid-delivery must not outlive the deadline either.
+      WHERE w.status IN ('pending', 'retrying', 'delivering')
         AND o.retention_days > 0
         AND w.created_at <= now() - make_interval(days => o.retention_days)
       LIMIT ${limit}

@@ -113,6 +113,12 @@ describe.skipIf(!hasInfra)('retention erases content and keeps it erased', () =>
     await setRetention(0)
     const bare = await receiveImage('LATE1')
     expect((await message(bare?.id as string))?.mediaRef).toBeNull()
+    // Under retention 0 the file name is content too, and is not kept.
+    const [named] = await app.db
+      .select({ fileName: schema.messages.mediaFileName })
+      .from(schema.messages)
+      .where(eq(schema.messages.id, bare?.id as string))
+    expect(named?.fileName).toBeNull()
 
     await setRetention(7)
     await receiveImage('LATE1')
@@ -210,41 +216,44 @@ describe.skipIf(!hasInfra)('retention erases content and keeps it erased', () =>
     expect(await repo.retry(dead.id)).toBe(false)
   })
 
-  /** Waiting in the queue is not a way past the deadline. */
-  it('a delivery still pending after the deadline is redacted and dropped', async () => {
-    await setRetention(1)
-    const [hook] = await app.db
-      .insert(schema.webhooks)
-      .values({
-        orgId: org.orgId,
-        url: 'https://example.com/p',
-        secret: 's'.repeat(32),
-        events: ['*'],
-      })
-      .returning({ id: schema.webhooks.id })
-    const [delivery] = await app.db
-      .insert(schema.webhookDeliveries)
-      .values({
-        orgId: org.orgId,
-        webhookId: hook?.id as string,
-        eventType: 'message.received',
-        payload: { body: 'ainda na fila' },
-        status: 'retrying',
-        createdAt: new Date(Date.now() - 2 * 86_400_000),
-      })
-      .returning({ id: schema.webhookDeliveries.id })
+  /** Waiting in the queue — or stuck mid-delivery — is not a way past the deadline. */
+  it.each(['retrying', 'delivering'] as const)(
+    'a %s delivery after the deadline is redacted and dropped',
+    async (stuckStatus) => {
+      await setRetention(1)
+      const [hook] = await app.db
+        .insert(schema.webhooks)
+        .values({
+          orgId: org.orgId,
+          url: 'https://example.com/p',
+          secret: 's'.repeat(32),
+          events: ['*'],
+        })
+        .returning({ id: schema.webhooks.id })
+      const [delivery] = await app.db
+        .insert(schema.webhookDeliveries)
+        .values({
+          orgId: org.orgId,
+          webhookId: hook?.id as string,
+          eventType: 'message.received',
+          payload: { body: 'ainda na fila' },
+          status: stuckStatus,
+          createdAt: new Date(Date.now() - 2 * 86_400_000),
+        })
+        .returning({ id: schema.webhookDeliveries.id })
 
-    await purgeExpiredContent(app.db)
+      await purgeExpiredContent(app.db)
 
-    const [row] = await app.db
-      .select({
-        payload: schema.webhookDeliveries.payload,
-        status: schema.webhookDeliveries.status,
-      })
-      .from(schema.webhookDeliveries)
-      .where(eq(schema.webhookDeliveries.id, delivery?.id as string))
-    expect(row).toEqual({ payload: { redacted: true }, status: 'dead' })
-  })
+      const [row] = await app.db
+        .select({
+          payload: schema.webhookDeliveries.payload,
+          status: schema.webhookDeliveries.status,
+        })
+        .from(schema.webhookDeliveries)
+        .where(eq(schema.webhookDeliveries.id, delivery?.id as string))
+      expect(row).toEqual({ payload: { redacted: true }, status: 'dead' })
+    },
+  )
 
   it('deleting a session redacts the webhook deliveries that carried its messages', async () => {
     const doomed = await createSession(app.db, org.orgId)
