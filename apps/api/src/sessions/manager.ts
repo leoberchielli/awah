@@ -261,6 +261,8 @@ export class SessionManager {
      * confusing symptom this protocol has. The SET NX guarantees that only one
      * node wins, even if they all try in the same millisecond.
      */
+    // The lease can only be younger than this: the watchdog's first deadline counts from here.
+    const acquiringAt = Date.now()
     if (!(await this.deps.lease.acquire(sessionId))) {
       const owner = await this.deps.lease.owner(sessionId)
       throw conflict(
@@ -346,7 +348,7 @@ export class SessionManager {
       attempts: 0,
       timer: null,
       leaseTimer: null,
-      leaseConfirmedAt: Date.now(),
+      leaseConfirmedAt: acquiringAt,
       renewing: false,
       leaseWatch: null,
       stopping: false,

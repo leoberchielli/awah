@@ -39,10 +39,14 @@ describe.skipIf(!hasInfra)('ownership renewal when Redis is unreachable', () => 
   function managerWith(
     renew: () => Promise<boolean>,
     cleanup: () => Promise<void> = () => Promise.reject(new Error('connect ECONNREFUSED')),
+    acquireDelayMs = 0,
   ) {
     const lease = {
       ttl: 2000,
-      acquire: async () => true,
+      acquire: async () => {
+        await sleep(acquireDelayMs)
+        return true
+      },
       renew,
       release: cleanup,
       owner: async () => 'awah-test',
@@ -111,6 +115,22 @@ describe.skipIf(!hasInfra)('ownership renewal when Redis is unreachable', () => 
     expect(adapter?.isReady()).toBe(false)
     // The lease (TTL 2000 ms from acquisition) could not have expired yet.
     expect(closedAfter).toBeLessThan(2000)
+  }, 15_000)
+
+  /**
+   * The lease may have been written at any moment of a slow acquire. Counting
+   * the first deadline from after it (as the entry's creation did) pushed the
+   * step-down past the moment another node could adopt.
+   */
+  it('counts the first deadline from the start of the acquire', async () => {
+    const never = () => new Promise<never>(() => {})
+    const manager = managerWith(never, never, 600)
+    const sessionId = await simulatorSession()
+    const before = Date.now()
+    await manager.start(org.orgId, sessionId)
+    while (manager.isRunning(sessionId) && Date.now() - before < 4000) await sleep(20)
+    expect(manager.isRunning(sessionId)).toBe(false)
+    expect(Date.now() - before).toBeLessThan(2000)
   }, 15_000)
 
   it('keeps the session while renewals succeed', async () => {

@@ -165,3 +165,15 @@ describe('private destinations', () => {
     expect(() => loadEnv({ ...valid, PRIVATE_TARGET_ALLOWLIST: '10.0.0.0/8' })).toThrow()
   })
 })
+
+describe('lease timings', () => {
+  /** 15000/13000 dropped every healthy session at its own step-down deadline. */
+  it('refuses renewals slower than a third of the TTL', () => {
+    expect(() => loadEnv({ ...valid, LEASE_TTL_MS: '15000', LEASE_RENEW_MS: '13000' })).toThrow(
+      'LEASE_RENEW_MS',
+    )
+    expect(
+      loadEnv({ ...valid, LEASE_TTL_MS: '15000', LEASE_RENEW_MS: '5000' }).LEASE_RENEW_MS,
+    ).toBe(5000)
+  })
+})

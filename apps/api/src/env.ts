@@ -496,6 +496,22 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     )
   }
 
+  /*
+   * The session steps down a fifth of the TTL (at most 3 s) before the lease
+   * could expire, and a renewal may take up to one interval to answer. With
+   * renewals slower than a third of the TTL a healthy session misses its own
+   * deadline — 15000/13000 dropped every one of them.
+   */
+  if (env.LEASE_RENEW_MS * 3 > env.LEASE_TTL_MS) {
+    throw new Error(
+      [
+        `LEASE_RENEW_MS (${env.LEASE_RENEW_MS}) has to be at most a third of LEASE_TTL_MS (${env.LEASE_TTL_MS}).`,
+        'Slower renewals let a healthy session reach its own step-down deadline.',
+        'The defaults are 15000 and 5000.',
+      ].join('\n'),
+    )
+  }
+
   if (env.NODE_ENV === 'production' && env.ALLOW_PRIVATE_INTEGRATION_TARGETS) {
     throw new Error(
       [

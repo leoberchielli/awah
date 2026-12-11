@@ -902,7 +902,7 @@ operations would work or not depending on which node the load balancer picked.
 | --- | --- | --- |
 | `NODE_ID` | hostname | The replica's identity in the cluster |
 | `LEASE_TTL_MS` | 15000 | How long ownership survives without renewal |
-| `LEASE_RENEW_MS` | 5000 | Renewal interval |
+| `LEASE_RENEW_MS` | 5000 | Renewal interval; at most a third of `LEASE_TTL_MS` (the boot refuses more) |
 | `FAILOVER_SCAN_MS` | 10000 | Sweep for orphaned sessions |
 | `COMMAND_TIMEOUT_MS` | 10000 | Wait for a response from another node |
 

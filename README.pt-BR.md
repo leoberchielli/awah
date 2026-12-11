@@ -877,7 +877,7 @@ o balanceador escolhesse o nó.
 | --- | --- | --- |
 | `NODE_ID` | hostname | Identidade da réplica no cluster |
 | `LEASE_TTL_MS` | 15000 | Vida da posse sem renovação |
-| `LEASE_RENEW_MS` | 5000 | Intervalo de renovação |
+| `LEASE_RENEW_MS` | 5000 | Intervalo de renovação; no máximo um terço do `LEASE_TTL_MS` (o boot recusa mais) |
 | `FAILOVER_SCAN_MS` | 10000 | Varredura de sessões órfãs |
 | `COMMAND_TIMEOUT_MS` | 10000 | Espera por resposta de outro nó |
 
