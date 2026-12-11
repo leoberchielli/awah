@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { createDb, type Database, eq, schema, sql } from '@awah/db'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { claimOutbox, markFailed, markSent, recoverStuck, release } from '../../src/messaging/queue'
+import {
+  claimOutbox,
+  markFailed,
+  markSent,
+  recoverStuck,
+  release,
+  touchClaim,
+} from '../../src/messaging/queue'
 import { OutboxRepository } from '../../src/repos/outbox'
 import { createSession, type SeededOrg, seedOrg } from './helpers'
 
@@ -102,7 +109,7 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
 
       const [claimed] = await claimOutbox(db, [sessionId], 10)
       if (!claimed) throw new Error('nada reservado')
-      await markSent(db, claimed.id, 'ENGINE-1')
+      await markSent(db, claimed, 'ENGINE-1')
 
       const next = await claimOutbox(db, [sessionId], 10)
       expect(next).toHaveLength(1)
@@ -139,7 +146,7 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
       const [job] = await claimOutbox(db, [sessionId], 1)
       if (!job) throw new Error('nada reservado')
 
-      const result = await markFailed(db, job.id, 'timeout na engine', 60_000)
+      const result = await markFailed(db, job, 'timeout na engine', 60_000)
       expect(result).toBe('queued')
 
       const row = await repo.findById(job.id)
@@ -162,11 +169,12 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
       })
 
       for (let i = 0; i < 2; i++) {
+        const claimId = randomUUID()
         await db
           .update(schema.outboxMessages)
-          .set({ status: 'sending', availableAt: new Date() })
+          .set({ status: 'sending', availableAt: new Date(), claimId })
           .where(eq(schema.outboxMessages.id, row.id))
-        await markFailed(db, row.id, `falha ${i + 1}`, 0)
+        await markFailed(db, { id: row.id, claimId }, `falha ${i + 1}`, 0)
       }
 
       const dead = await repo.findById(row.id)
@@ -184,7 +192,12 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
         maxAttempts: 1,
       })
 
-      await markFailed(db, row.id, 'falhou', 0)
+      const claimId = randomUUID()
+      await db
+        .update(schema.outboxMessages)
+        .set({ status: 'sending', claimId })
+        .where(eq(schema.outboxMessages.id, row.id))
+      await markFailed(db, { id: row.id, claimId }, 'falhou', 0)
       expect((await repo.findById(row.id))?.status).toBe('dead')
 
       expect(await repo.retry(row.id)).toBe(true)
@@ -200,7 +213,7 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
       const [job] = await claimOutbox(db, [sessionId], 1)
       if (!job) throw new Error('nada reservado')
 
-      await release(db, job.id, 0)
+      await release(db, job, 0)
       const row = await repo.findById(job.id)
 
       expect(row?.status).toBe('queued')
@@ -229,6 +242,46 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
 
       const claimed = await claimOutbox(db, [sessionId], 10)
       expect(claimed).toHaveLength(1)
+    })
+
+    /**
+     * The duplicate this prevents: a send slowed down by the risk engine was
+     * recovered as "stuck", claimed and sent again by another worker, and the
+     * first attempt then finished on top of it.
+     */
+    it('a recovered claim can no longer finish the send', async () => {
+      await enqueue('5511900000013@s.whatsapp.net', 'lenta')
+      const [first] = await claimOutbox(db, [sessionId], 1)
+      if (!first) throw new Error('nada reservado')
+
+      await db.execute(
+        sql`UPDATE outbox_messages SET updated_at = now() - interval '10 minutes' WHERE id = ${first.id}::uuid`,
+      )
+      await recoverStuck(db, 60_000)
+      const [second] = await claimOutbox(db, [sessionId], 10)
+      expect(second?.id).toBe(first.id)
+
+      // The old worker comes back: none of its outcomes lands.
+      expect(await markSent(db, first, 'ENGINE-OLD')).toBe(false)
+      expect(await markFailed(db, first, 'late', 0)).toBe('lost')
+      await release(db, first, 0)
+      expect((await repo.findById(first.id))?.status).toBe('sending')
+
+      expect(await markSent(db, second as NonNullable<typeof second>, 'ENGINE-NEW')).toBe(true)
+      expect((await repo.findById(first.id))?.engineMessageId).toBe('ENGINE-NEW')
+    })
+
+    it('a heartbeat keeps a slow send from being taken as stuck', async () => {
+      await enqueue('5511900000014@s.whatsapp.net', 'digitando')
+      const [job] = await claimOutbox(db, [sessionId], 1)
+      if (!job) throw new Error('nada reservado')
+      await db.execute(
+        sql`UPDATE outbox_messages SET updated_at = now() - interval '10 minutes' WHERE id = ${job.id}::uuid`,
+      )
+
+      await touchClaim(db, job)
+      expect(await recoverStuck(db, 60_000)).toBe(0)
+      expect(await markSent(db, job, 'ENGINE-2')).toBe(true)
     })
 
     it('does not touch a recent send', async () => {

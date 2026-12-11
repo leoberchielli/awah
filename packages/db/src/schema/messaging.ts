@@ -56,6 +56,13 @@ export const outboxMessages = pgTable(
     heldReason: text('held_reason'),
     lastError: text('last_error'),
 
+    /**
+     * Token of the current claim. Every finish (sent, failed, held, released)
+     * must present it, so a worker whose claim was recovered from under it
+     * cannot overwrite the outcome of the attempt that replaced it.
+     */
+    claimId: uuid('claim_id'),
+
     /** Id the engine assigned after the send, used in reconciliation. */
     engineMessageId: text('engine_message_id'),
 

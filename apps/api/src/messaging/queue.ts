@@ -20,7 +20,12 @@ export interface ClaimedJob {
   payload: Record<string, unknown>
   attempts: number
   maxAttempts: number
+  /** Token of this claim; every finish has to present it. */
+  claimId: string
 }
+
+/** What identifies one claim of one send. */
+export type ClaimRef = Pick<ClaimedJob, 'id' | 'claimId'>
 
 /**
  * Claims up to `limit` eligible sends.
@@ -72,7 +77,7 @@ export async function claimOutbox(
       LIMIT ${limit}
     )
     UPDATE outbox_messages target
-    SET status = 'sending', updated_at = now()
+    SET status = 'sending', claim_id = gen_random_uuid(), updated_at = now()
     FROM heads
     WHERE target.id = heads.id
       AND target.status = 'queued'
@@ -85,7 +90,8 @@ export async function claimOutbox(
       target.type,
       target.payload,
       target.attempts,
-      target.max_attempts
+      target.max_attempts,
+      target.claim_id
   `)
 
   return [...result].map((row) => {
@@ -100,20 +106,48 @@ export async function claimOutbox(
       payload: (r.payload ?? {}) as Record<string, unknown>,
       attempts: Number(r.attempts),
       maxAttempts: Number(r.max_attempts),
+      claimId: String(r.claim_id),
     }
   })
 }
 
-export async function markSent(db: Database, id: string, engineMessageId: string): Promise<void> {
-  await db.execute(sql`
+/** The claim is still the one this worker holds. */
+const holds = (claim: ClaimRef) =>
+  sql`id = ${claim.id}::uuid AND status = 'sending' AND claim_id = ${claim.claimId}::uuid`
+
+/**
+ * False when the claim is no longer this worker's: the send was recovered as
+ * stuck and claimed again. The outcome of that newer attempt wins.
+ */
+export async function markSent(
+  db: Database,
+  claim: ClaimRef,
+  engineMessageId: string,
+): Promise<boolean> {
+  const result = await db.execute(sql`
     UPDATE outbox_messages
     SET status = 'sent',
         engine_message_id = ${engineMessageId},
         sent_at = now(),
         updated_at = now(),
+        claim_id = NULL,
         last_error = NULL
-    WHERE id = ${id}::uuid
+    WHERE ${holds(claim)}
+    RETURNING id
   `)
+  return [...result].length > 0
+}
+
+/**
+ * Proof of life for a claim in progress.
+ *
+ * A send can legitimately take minutes between claim and finish — typing
+ * time, jitter, the risk engine's wait — and `recoverStuck` cannot tell that
+ * from a dead process by the clock alone. Without this, a slow send was handed
+ * to another worker while still in flight, and the customer got it twice.
+ */
+export async function touchClaim(db: Database, claim: ClaimRef): Promise<void> {
+  await db.execute(sql`UPDATE outbox_messages SET updated_at = now() WHERE ${holds(claim)}`)
 }
 
 /**
@@ -123,10 +157,10 @@ export async function markSent(db: Database, id: string, engineMessageId: string
  */
 export async function markFailed(
   db: Database,
-  id: string,
+  claim: ClaimRef,
   error: string,
   nextDelayMs: number,
-): Promise<'queued' | 'dead'> {
+): Promise<'queued' | 'dead' | 'lost'> {
   const result = await db.execute(sql`
     UPDATE outbox_messages
     SET attempts = attempts + 1,
@@ -139,13 +173,15 @@ export async function markFailed(
         available_at = CASE
           WHEN attempts + 1 >= max_attempts THEN available_at
           ELSE now() + (${nextDelayMs} || ' milliseconds')::interval
-        END
-    WHERE id = ${id}::uuid
+        END,
+        claim_id = NULL
+    WHERE ${holds(claim)}
     RETURNING status
   `)
 
   const first = [...result][0] as { status?: string } | undefined
-  return first?.status === 'dead' ? 'dead' : 'queued'
+  if (!first) return 'lost'
+  return first.status === 'dead' ? 'dead' : 'queued'
 }
 
 /**
@@ -155,14 +191,20 @@ export async function markFailed(
  * to whoever is operating: `held` means "the risk engine is protecting your
  * number", with a set time to go out. It consumes no attempt — nothing failed.
  */
-export async function hold(db: Database, id: string, until: Date, reason: string): Promise<void> {
+export async function hold(
+  db: Database,
+  claim: ClaimRef,
+  until: Date,
+  reason: string,
+): Promise<void> {
   await db.execute(sql`
     UPDATE outbox_messages
     SET status = 'queued',
         held_reason = ${reason},
         available_at = ${until.toISOString()}::timestamptz,
+        claim_id = NULL,
         updated_at = now()
-    WHERE id = ${id}::uuid AND status = 'sending'
+    WHERE ${holds(claim)}
   `)
 }
 
@@ -171,13 +213,14 @@ export async function hold(db: Database, id: string, until: Date, reason: string
  * session went down between the claim and the send — nothing failed to
  * deliver, there is just no way out right now.
  */
-export async function release(db: Database, id: string, delayMs = 5000): Promise<void> {
+export async function release(db: Database, claim: ClaimRef, delayMs = 5000): Promise<void> {
   await db.execute(sql`
     UPDATE outbox_messages
     SET status = 'queued',
         available_at = now() + (${delayMs} || ' milliseconds')::interval,
+        claim_id = NULL,
         updated_at = now()
-    WHERE id = ${id}::uuid AND status = 'sending'
+    WHERE ${holds(claim)}
   `)
 }
 
@@ -189,7 +232,7 @@ export async function release(db: Database, id: string, delayMs = 5000): Promise
 export async function recoverStuck(db: Database, olderThanMs: number): Promise<number> {
   const result = await db.execute(sql`
     UPDATE outbox_messages
-    SET status = 'queued', updated_at = now()
+    SET status = 'queued', claim_id = NULL, updated_at = now()
     WHERE status = 'sending'
       AND updated_at < now() - (${olderThanMs} || ' milliseconds')::interval
     RETURNING id

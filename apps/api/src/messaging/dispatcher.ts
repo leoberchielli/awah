@@ -18,6 +18,7 @@ import {
   markSent,
   recoverStuck,
   release,
+  touchClaim,
 } from './queue'
 
 export interface DispatcherDeps {
@@ -143,6 +144,24 @@ export class OutboxDispatcher {
   }
 
   private async deliver(job: ClaimedJob): Promise<void> {
+    // Keeps the claim alive for as long as this attempt runs.
+    const heartbeat = setInterval(
+      () => {
+        void touchClaim(this.deps.db, job).catch((error) => {
+          this.deps.logger.warn({ err: error, outboxId: job.id }, 'failed to renew claim')
+        })
+      },
+      Math.max(1000, Math.floor(this.deps.stuckAfterMs / 4)),
+    )
+    heartbeat.unref()
+    try {
+      return await this.deliverSpan(job)
+    } finally {
+      clearInterval(heartbeat)
+    }
+  }
+
+  private async deliverSpan(job: ClaimedJob): Promise<void> {
     return withSpan(
       'awah.outbox.deliver',
       {
@@ -167,13 +186,13 @@ export class OutboxDispatcher {
      * DLQ while the operator is still scanning the QR.
      */
     if (!adapter?.isReady()) {
-      await release(this.deps.db, job.id)
+      await release(this.deps.db, job)
       return
     }
 
     const content = readStoredContent(job.payload)
     if (!content) {
-      await markFailed(this.deps.db, job.id, 'payload has no content', 0)
+      await markFailed(this.deps.db, job, 'payload has no content', 0)
       return
     }
 
@@ -198,7 +217,7 @@ export class OutboxDispatcher {
 
     if (decision.action === 'held') {
       const until = decision.availableAt ?? new Date(Date.now() + 60_000)
-      await hold(this.deps.db, job.id, until, decision.reason)
+      await hold(this.deps.db, job, until, decision.reason)
       this.deps.observeSend?.('held', elapsed())
       this.deps.logger.info(
         { outboxId: job.id, until: until.toISOString(), reason: decision.reason },
@@ -223,7 +242,7 @@ export class OutboxDispatcher {
       // The session may have dropped during the wait.
       if (!adapter.isReady()) {
         await this.deps.risk.releaseReservation(job.sessionId, decision, job.chatId)
-        await release(this.deps.db, job.id)
+        await release(this.deps.db, job)
         return
       }
 
@@ -234,7 +253,12 @@ export class OutboxDispatcher {
         this.deps.media,
       )
       const result = await adapter.send(job.chatId, outbound)
-      await markSent(this.deps.db, job.id, result.engineMessageId)
+      if (!(await markSent(this.deps.db, job, result.engineMessageId))) {
+        this.deps.logger.error(
+          { outboxId: job.id },
+          'send went out after its claim was recovered; the newer attempt owns the row',
+        )
+      }
       await this.deps.risk.recordSent(
         job.sessionId,
         job.chatId,
@@ -258,9 +282,14 @@ export class OutboxDispatcher {
         capMs: 3_600_000,
       })
 
-      const outcome = await markFailed(this.deps.db, job.id, message, delay)
+      const outcome = await markFailed(this.deps.db, job, message, delay)
 
-      if (outcome === 'dead') {
+      if (outcome === 'lost') {
+        this.deps.logger.warn(
+          { outboxId: job.id },
+          'failure reported on a claim that was recovered',
+        )
+      } else if (outcome === 'dead') {
         this.deps.logger.error(
           { outboxId: job.id, attempts: job.attempts + 1, err: error },
           'send exhausted its attempts and went to the DLQ',
