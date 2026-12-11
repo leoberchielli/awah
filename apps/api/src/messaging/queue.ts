@@ -42,10 +42,38 @@ export type ClaimRef = Pick<ClaimedJob, 'id' | 'claimId'>
  *    not come back in the RETURNING. Same effect as a SKIP LOCKED, without the
  *    risk of combining an explicit lock with an aggregated subquery.
  */
+/**
+ * How the claim shares the node's slots, so that no tenant takes them all.
+ *
+ * Each organization with work waiting (or in flight) gets an equal share of
+ * the slots minus one, so at least one slot stays free for an organization
+ * that has nothing in flight yet; the share never passes `perOrgMax`, and one
+ * session never passes `perSessionMax`. The heads are taken in turns —
+ * every organization's first, then every one's second.
+ */
+export interface ClaimFairness {
+  /** Total slots on this node. */
+  capacity: number
+  /** Deliveries in flight on this node, per organization and per session. */
+  busyOrgs: Record<string, number>
+  busySessions: Record<string, number>
+  perOrgMax: number
+  perSessionMax: number
+}
+
+const UNLIMITED: ClaimFairness = {
+  capacity: 1_000_000,
+  busyOrgs: {},
+  busySessions: {},
+  perOrgMax: 1_000_000,
+  perSessionMax: 1_000_000,
+}
+
 export async function claimOutbox(
   db: Database,
   sessionIds: string[],
   limit: number,
+  fairness: ClaimFairness = UNLIMITED,
 ): Promise<ClaimedJob[]> {
   if (sessionIds.length === 0 || limit <= 0) return []
 
@@ -62,7 +90,8 @@ export async function claimOutbox(
 
   const result = await db.execute(sql`
     WITH heads AS (
-      SELECT DISTINCT ON (o.session_id, o.chat_id) o.id
+      SELECT DISTINCT ON (o.session_id, o.chat_id)
+        o.id, o.org_id::text AS org_id, o.session_id::text AS session_id, o.available_at, o.seq
       FROM outbox_messages o
       WHERE o.status = 'queued'
         AND o.available_at <= now()
@@ -74,12 +103,40 @@ export async function claimOutbox(
             AND busy.status = 'sending'
         )
       ORDER BY o.session_id, o.chat_id, o.seq
+    ),
+    busy_orgs AS (
+      SELECT key AS org_id, value::int AS n FROM jsonb_each_text(${JSON.stringify(fairness.busyOrgs)}::jsonb)
+    ),
+    busy_sessions AS (
+      SELECT key AS session_id, value::int AS n FROM jsonb_each_text(${JSON.stringify(fairness.busySessions)}::jsonb)
+    ),
+    orgs AS (
+      SELECT org_id FROM heads UNION SELECT org_id FROM busy_orgs
+    ),
+    share AS (
+      SELECT LEAST(${fairness.perOrgMax}, GREATEST(1, (${fairness.capacity} - 1) / GREATEST(1, count(*))))::int AS n
+      FROM orgs
+    ),
+    ranked AS (
+      SELECT h.id, h.org_id, h.session_id, h.available_at,
+        row_number() OVER (PARTITION BY h.org_id ORDER BY h.available_at, h.seq) AS org_turn,
+        row_number() OVER (PARTITION BY h.session_id ORDER BY h.available_at, h.seq) AS session_turn
+      FROM heads h
+    ),
+    picked AS (
+      SELECT r.id
+      FROM ranked r
+      LEFT JOIN busy_orgs bo ON bo.org_id = r.org_id
+      LEFT JOIN busy_sessions bs ON bs.session_id = r.session_id
+      WHERE r.org_turn + COALESCE(bo.n, 0) <= (SELECT n FROM share)
+        AND r.session_turn + COALESCE(bs.n, 0) <= ${fairness.perSessionMax}
+      ORDER BY r.org_turn, r.available_at
       LIMIT ${limit}
     )
     UPDATE outbox_messages target
     SET status = 'sending', claim_id = gen_random_uuid(), updated_at = now()
-    FROM heads
-    WHERE target.id = heads.id
+    FROM picked
+    WHERE target.id = picked.id
       AND target.status = 'queued'
     RETURNING
       target.id,

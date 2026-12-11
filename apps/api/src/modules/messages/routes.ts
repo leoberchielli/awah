@@ -4,8 +4,9 @@ import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { requireAuth } from '../../auth/plugin'
+import { apiKeyCan, can } from '../../auth/rbac'
 import { scopeCondition } from '../../auth/scope'
-import { badRequest, notFound } from '../../lib/errors'
+import { badRequest, forbidden, notFound } from '../../lib/errors'
 import {
   contentInputSchema,
   messageTypeOf,
@@ -121,6 +122,29 @@ export async function messageRoutes(app: FastifyInstance) {
        * the bypass is auditable.
        */
       const bypassRisk = request.headers['x-awah-bypass-risk'] === 'true'
+      if (bypassRisk) {
+        /*
+         * Not for every key that can send: skipping the engine also skips the
+         * pacing that keeps one tenant from flooding the send slots.
+         */
+        const allowed =
+          auth.kind === 'api_key'
+            ? apiKeyCan(auth.role, 'message:bypass_risk')
+            : can(auth.role, 'message:bypass_risk')
+        if (!allowed) {
+          throw forbidden(`Skipping the risk engine needs the admin role; yours is ${auth.role}.`)
+        }
+        request.log.warn(
+          {
+            audit: 'risk_bypass',
+            orgId: auth.orgId,
+            sessionId,
+            userId: auth.userId,
+            apiKeyId: auth.apiKeyId,
+          },
+          'send queued with the risk engine bypassed',
+        )
+      }
 
       const { text, content: input } = request.body
       if (Boolean(text) === Boolean(input)) {

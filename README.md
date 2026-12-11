@@ -540,8 +540,10 @@ what is being avoided.
 curl -X POST .../messages -H 'x-awah-bypass-risk: true' ...
 ```
 
-Cuts the line, on the caller's own responsibility. It is recorded in
-`risk_events` like any other decision.
+Cuts the line, on the caller's own responsibility. It needs the admin role
+(permission `message:bypass_risk`; an operator key gets 403), every use is
+logged with who asked, and it is recorded in `risk_events` like any other
+decision.
 
 `RISK_ENGINE_ENABLED=false` turns everything off. Only use it with a disposable
 number.

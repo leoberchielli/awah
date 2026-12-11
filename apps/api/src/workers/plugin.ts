@@ -220,6 +220,8 @@ export const workersPlugin = fp(
       intervalMs: app.env.OUTBOX_POLL_MS,
       batchSize: app.env.OUTBOX_BATCH_SIZE,
       maxConcurrent: app.env.OUTBOX_MAX_CONCURRENT,
+      maxPerOrg: app.env.OUTBOX_MAX_INFLIGHT_PER_ORG,
+      maxPerSession: app.env.OUTBOX_MAX_INFLIGHT_PER_SESSION,
       stuckAfterMs: app.env.OUTBOX_STUCK_AFTER_MS,
       media: mediaFetchPolicy(app.env),
 

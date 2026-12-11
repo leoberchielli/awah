@@ -272,6 +272,10 @@ réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
 - O despachante de webhooks divide as vagas entre organizações (no máximo
   metade do lote em voo por organização) e não espera mais o lote inteiro;
   `WEBHOOK_MAX_PER_ORG` (padrão 25) limita as assinaturas por organização.
+- Vagas de envio divididas entre organizações (`OUTBOX_MAX_INFLIGHT_PER_ORG`,
+  `OUTBOX_MAX_INFLIGHT_PER_SESSION`); download de `media.url` com prazo próprio
+  de 15 s (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` exige papel admin e
+  vai para o log.
 
 ### Corrigido
 

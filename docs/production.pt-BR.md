@@ -232,6 +232,20 @@ A attestation prova que aquela imagem saiu daquele commit, por aquele workflow.
 Quem roda um gateway com as credenciais dos próprios clientes dentro tem motivo
 de sobra para conferir isso antes de subir.
 
+## Limites por tenant
+
+Uma organização não pode esgotar o que as outras precisam. Estas variáveis
+limitam o que um tenant ocupa num nó; os padrões servem à maioria das
+instalações.
+
+| Variável | Padrão | O que limita |
+| --- | --- | --- |
+| `OUTBOX_MAX_CONCURRENT` | 50 | Vagas de envio no nó. Cada organização com trabalho recebe uma parte igual menos uma, e sempre sobra uma vaga para quem chega |
+| `OUTBOX_MAX_INFLIGHT_PER_ORG` | 25 | Envios de uma organização em andamento |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios de uma sessão em andamento |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio; ocupa uma vaga, por isso é curto |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
+
 ## O que monitorar
 
 Alertas que valem a pena, em ordem de urgência:

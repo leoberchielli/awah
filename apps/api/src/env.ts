@@ -134,6 +134,11 @@ const envSchema = z.object({
     .min(1024)
     .max(2 * 1024 * 1024 * 1024)
     .default(100 * 1024 * 1024),
+  /**
+   * Deadline for downloading a `media.url` at send time. The download holds a
+   * send slot, so it is short: a URL that never answers frees the slot.
+   */
+  MEDIA_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
   /** Deadline for fetching and decrypting one received media file. */
   MEDIA_DOWNLOAD_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(60_000),
 
@@ -209,6 +214,13 @@ const envSchema = z.object({
 
   /** Concurrent sends per node. Human jitter holds each one for seconds. */
   OUTBOX_MAX_CONCURRENT: z.coerce.number().int().positive().max(1000).default(50),
+  /**
+   * Most sends one organization / one session may have in flight on a node.
+   * Below these, the slots are shared equally among the organizations with
+   * work, with one kept free: one tenant cannot hold every send slot.
+   */
+  OUTBOX_MAX_INFLIGHT_PER_ORG: z.coerce.number().int().positive().max(1000).default(25),
+  OUTBOX_MAX_INFLIGHT_PER_SESSION: z.coerce.number().int().positive().max(1000).default(10),
 
   /** How often to purge content the retention policy has expired. */
   RETENTION_SWEEP_MS: z.coerce.number().int().positive().default(600_000),

@@ -271,6 +271,10 @@ migrations 0009–0012 and a maintenance window on large `messages` tables; see
 - Webhook dispatcher shares its slots across organizations (at most half the
   batch in flight per organization) and no longer waits for a whole batch;
   `WEBHOOK_MAX_PER_ORG` (default 25) bounds subscriptions per organization.
+- Send slots shared across organizations (`OUTBOX_MAX_INFLIGHT_PER_ORG`,
+  `OUTBOX_MAX_INFLIGHT_PER_SESSION`); `media.url` downloads have their own
+  15 s deadline (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` needs the admin
+  role and is logged.
 
 ### Fixed
 

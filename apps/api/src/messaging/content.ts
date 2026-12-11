@@ -322,8 +322,13 @@ export interface MediaFetchOptions {
  * host here would turn every key that can send into a read proxy into the
  * network. Files on an internal server go as base64.
  */
-export function mediaFetchPolicy(env: { MEDIA_MAX_BYTES: number }): MediaFetchOptions {
-  return { maxBytes: env.MEDIA_MAX_BYTES }
+export function mediaFetchPolicy(env: {
+  MEDIA_MAX_BYTES: number
+  MEDIA_FETCH_TIMEOUT_MS?: number
+}): MediaFetchOptions {
+  // Its own short deadline: the fetch runs inside a send slot, and a URL that
+  // never answers must give the slot back, not hold it.
+  return { maxBytes: env.MEDIA_MAX_BYTES, timeoutMs: env.MEDIA_FETCH_TIMEOUT_MS ?? 15_000 }
 }
 
 /** Reads a response body up to a ceiling, without trusting Content-Length. */

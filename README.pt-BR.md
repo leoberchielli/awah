@@ -530,8 +530,10 @@ Intervalo uniforme produz um padrão regular, que é justamente o que se evita.
 curl -X POST .../messages -H 'x-awah-bypass-risk: true' ...
 ```
 
-Fura a fila sob responsabilidade de quem chamou. Fica registrado em
-`risk_events` como qualquer outra decisão.
+Fura a fila sob responsabilidade de quem chamou. Exige o papel admin
+(permissão `message:bypass_risk`; chave de operador recebe 403), cada uso vai
+para o log com quem pediu e fica registrado em `risk_events` como qualquer
+outra decisão.
 
 `RISK_ENGINE_ENABLED=false` desliga tudo. Só use com número descartável.
 

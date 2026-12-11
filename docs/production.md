@@ -233,6 +233,19 @@ The attestation proves that image came out of that commit, through that workflow
 Anyone running a gateway with their own customers' credentials inside it has
 reason enough to check this before deploying.
 
+## Limits per tenant
+
+One organization must not be able to use up what the others need. These bound
+what a single tenant takes on one node; the defaults suit most installations.
+
+| Variable | Default | What it bounds |
+| --- | --- | --- |
+| `OUTBOX_MAX_CONCURRENT` | 50 | Send slots on the node. Each organization with work gets an equal share minus one, so one slot stays free for whoever arrives next |
+| `OUTBOX_MAX_INFLIGHT_PER_ORG` | 25 | Sends one organization may have in flight |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends one session may have in flight |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time; it holds a send slot, so it is short |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
+
 ## What to monitor
 
 Alerts worth having, in order of urgency:

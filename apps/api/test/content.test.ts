@@ -187,6 +187,28 @@ describe('media.url only ever reaches public addresses', () => {
     )
   })
 
+  /**
+   * The download holds a send slot: a URL that never answers used to keep it
+   * for the 30 s default. Its own deadline (15 s, MEDIA_FETCH_TIMEOUT_MS)
+   * gives the slot back.
+   */
+  it('gives up on a URL that never answers at its own deadline', async () => {
+    expect(mediaFetchPolicy(env({})).timeoutMs).toBe(15_000)
+    const policy = mediaFetchPolicy(env({ MEDIA_FETCH_TIMEOUT_MS: '1000' }))
+    const hanging = ((_url: string | URL, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      })) as unknown as typeof fetch
+    const started = Date.now()
+    await expect(
+      resolveMedia(
+        { url: 'https://cdn.example.com/never.jpg' },
+        { ...policy, fetchImpl: hanging, resolve: async () => ['93.184.216.34'] },
+      ),
+    ).rejects.toThrow()
+    expect(Date.now() - started).toBeLessThan(3000)
+  })
+
   /** The allowlist names destinations for webhooks and integrations, never for media. */
   it('refuses a host on the private allowlist', async () => {
     const policy = mediaFetchPolicy(env({ PRIVATE_TARGET_ALLOWLIST: 'files.internal:80' }))

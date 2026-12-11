@@ -35,6 +35,13 @@ export interface DispatcherDeps {
   batchSize: number
   /** Ceiling on simultaneous sends on this node, across all sessions. */
   maxConcurrent: number
+  /**
+   * Most sends one organization (and one session) may have in flight here.
+   * Below that, each organization with work gets an equal share of the slots,
+   * minus one kept free for whoever arrives next — see `ClaimFairness`.
+   */
+  maxPerOrg?: number
+  maxPerSession?: number
   /** A send stuck in 'sending' past this came from a process that died. */
   stuckAfterMs: number
   onDelivered: (job: ClaimedJob, engineMessageId: string, sentAt: Date) => Promise<void>
@@ -64,8 +71,8 @@ export class OutboxDispatcher {
   private stopped = true
   private claiming = false
   private ticksSinceRecovery = 0
-  /** Deliveries in flight, by outbox id. */
-  private readonly inFlight = new Set<string>()
+  /** Deliveries in flight, by outbox id, with whose they are. */
+  private readonly inFlight = new Map<string, { orgId: string; sessionId: string }>()
 
   constructor(private readonly deps: DispatcherDeps) {}
 
@@ -122,14 +129,27 @@ export class OutboxDispatcher {
       const sessionIds = this.deps.sessions.activeSessionIds()
       if (sessionIds.length === 0) return
 
+      const busyOrgs: Record<string, number> = {}
+      const busySessions: Record<string, number> = {}
+      for (const { orgId, sessionId } of this.inFlight.values()) {
+        busyOrgs[orgId] = (busyOrgs[orgId] ?? 0) + 1
+        busySessions[sessionId] = (busySessions[sessionId] ?? 0) + 1
+      }
       const jobs = await claimOutbox(
         this.deps.db,
         sessionIds,
         Math.min(this.deps.batchSize, capability),
+        {
+          capacity: this.deps.maxConcurrent,
+          busyOrgs,
+          busySessions,
+          perOrgMax: this.deps.maxPerOrg ?? this.deps.maxConcurrent,
+          perSessionMax: this.deps.maxPerSession ?? this.deps.maxConcurrent,
+        },
       )
 
       for (const job of jobs) {
-        this.inFlight.add(job.id)
+        this.inFlight.set(job.id, { orgId: job.orgId, sessionId: job.sessionId })
         void this.deliver(job)
           .catch((error) => {
             this.deps.logger.error({ err: error, outboxId: job.id }, 'delivery threw')
