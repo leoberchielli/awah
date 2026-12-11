@@ -1,12 +1,17 @@
+import { createHash } from 'node:crypto'
 import { and, eq, isNotNull, isNull, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { type AuthContext, requireAuth } from '../../auth/plugin'
-import { downloadBaileysMedia, isExpiredMediaError } from '../../engines/baileys/media'
+import {
+  downloadBaileysMedia,
+  isExpiredMediaError,
+  MediaTooLargeError,
+} from '../../engines/baileys/media'
 import type { GroupSummary, MessageKeyRef, NumberCheck } from '../../engines/types'
 import { decrypt, encrypt } from '../../lib/crypto'
-import { badRequest, conflict, notFound } from '../../lib/errors'
+import { AppError, badRequest, conflict, notFound } from '../../lib/errors'
 import { findForRedelivery, messageReceivedPayload } from '../../messaging/inbound'
 import { markAnnounced } from '../../messaging/persistence'
 import { SessionRepository } from '../../repos/sessions'
@@ -19,6 +24,22 @@ function assertInScope(auth: AuthContext, sessionId: string): void {
   }
 }
 
+/**
+ * `Content-Disposition` for a name that may not be ASCII.
+ *
+ * Node refuses a header value outside Latin-1, so a legitimate "Relatório –
+ * março.pdf" made the response fail. RFC 6266: an ASCII `filename` for old
+ * clients and the real name in `filename*`, percent-encoded as RFC 5987 asks.
+ */
+export function contentDisposition(name: string): string {
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
+  const encoded = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
 /** A file name safe for Content-Disposition: no path, no quotes, no control characters. */
 export function safeFileName(name: string | null, fallback: string): string {
   const base = (name ?? '').split(/[\\/]/).pop() ?? ''
@@ -26,6 +47,8 @@ export function safeFileName(name: string | null, fallback: string): string {
   const cleaned = base.replace(/[\u0000-\u001f\u007f"]/g, '').trim()
   return cleaned.slice(0, 200) || fallback
 }
+
+const payloadTooLarge = (message: string) => new AppError(413, 'payload_too_large', message)
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -85,9 +108,9 @@ export async function chatRoutes(app: FastifyInstance) {
         .select({
           id: schema.messages.id,
           mediaRef: schema.messages.mediaRef,
+          size: schema.messages.mediaSize,
           mimeType: schema.messages.mediaMimeType,
           fileName: schema.messages.mediaFileName,
-          sha256: schema.messages.mediaSha256,
         })
         .from(schema.messages)
         .where(
@@ -112,10 +135,41 @@ export async function chatRoutes(app: FastifyInstance) {
         throw notFound('No downloadable media for this message (none, or erased by retention).')
       }
 
+      const maxBytes = app.env.MEDIA_DOWNLOAD_MAX_BYTES
+      if (row.size !== null && row.size > maxBytes) {
+        throw payloadTooLarge(
+          `This file is ${row.size} bytes; the gateway serves up to ${maxBytes} (MEDIA_DOWNLOAD_MAX_BYTES).`,
+        )
+      }
+
+      /*
+       * A deadline, and the client leaving: either one stops the CDN transfer
+       * instead of leaving it running detached.
+       */
+      const gone = new AbortController()
+      reply.raw.on('close', () => {
+        if (!reply.raw.writableFinished) gone.abort()
+      })
+      const limits = {
+        maxBytes,
+        signal: AbortSignal.any([
+          gone.signal,
+          AbortSignal.timeout(app.env.MEDIA_DOWNLOAD_TIMEOUT_MS),
+        ]),
+      }
+      const download = async (from: string) => {
+        try {
+          return await downloadBaileysMedia(from, limits)
+        } catch (error) {
+          if (error instanceof MediaTooLargeError) throw payloadTooLarge(error.message)
+          throw error
+        }
+      }
+
       let descriptor = decrypt(row.mediaRef, encryptionKey)
       let data: Buffer
       try {
-        data = await downloadBaileysMedia(descriptor)
+        data = await download(descriptor)
       } catch (error) {
         if (!isExpiredMediaError(error)) throw error
         const refreshed = await app.sessions.engineOpAnywhere<{ descriptor: string }>(
@@ -139,19 +193,28 @@ export async function chatRoutes(app: FastifyInstance) {
               isNull(schema.messages.contentPurgedAt),
             ),
           )
-        data = await downloadBaileysMedia(descriptor)
+        data = await download(descriptor)
       }
 
       const mimeType = row.mimeType ?? 'application/octet-stream'
       const extension = EXTENSIONS[mimeType.split(';')[0]?.trim() ?? ''] ?? 'bin'
-      const fileName = safeFileName(row.fileName, `${request.params.messageId}.${extension}`)
+      // The fallback is built from the id in the URL, so it is cleaned the same way.
+      const fileName = safeFileName(
+        row.fileName,
+        safeFileName(`${messageId}.${extension}`, `media.${extension}`),
+      )
 
       void reply
         .header('content-type', mimeType)
         .header('content-length', data.length)
-        .header('content-disposition', `attachment; filename="${fileName}"`)
+        .header('content-disposition', contentDisposition(fileName))
         .header('cache-control', 'private, no-store')
-      if (row.sha256) void reply.header('x-awah-media-sha256', row.sha256)
+        /*
+         * Computed from the bytes served. The sender's declared hash is in the
+         * webhook; repeating it here would invite integrators to trust it for
+         * integrity or dedup.
+         */
+        .header('x-awah-media-sha256', createHash('sha256').update(data).digest('base64'))
       return reply.send(data)
     },
   )

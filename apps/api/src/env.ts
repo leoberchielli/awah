@@ -117,6 +117,23 @@ const envSchema = z.object({
     .default(16 * 1024 * 1024),
 
   /**
+   * Largest received media file the download route serves.
+   *
+   * The file is chosen by whoever sent it, and the route holds it decrypted in
+   * memory until the MAC is checked — the size a stranger picks must not be
+   * the memory this process spends. Checked against the size the sender
+   * declared before anything is fetched, and again on the bytes as they come.
+   */
+  MEDIA_DOWNLOAD_MAX_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(2 * 1024 * 1024 * 1024)
+    .default(100 * 1024 * 1024),
+  /** Deadline for fetching and decrypting one received media file. */
+  MEDIA_DOWNLOAD_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(60_000),
+
+  /**
    * Days of history sync kept after pairing or reconnecting. It is what makes
    * redelivery possible after an outage; zero turns it off.
    */

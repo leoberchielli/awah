@@ -167,6 +167,27 @@ describe.skipIf(!hasInfra)('inbound messages, redelivery and rich sends', () => 
     expect(res.statusCode).toBe(404)
   })
 
+  /** The declared size is checked before anything is fetched from the CDN. */
+  it('refuses a file larger than the download ceiling without fetching it', async () => {
+    const big = await receive('HUGE1', {
+      type: 'document',
+      media: {
+        mimeType: 'application/pdf',
+        fileName: 'enorme.pdf',
+        size: app.env.MEDIA_DOWNLOAD_MAX_BYTES + 1,
+        sha256: 'c2hh',
+        descriptor: '{"type":"document"}',
+      },
+    })
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/sessions/${sessionId}/messages/${big?.id}/media`,
+      headers: auth(),
+    })
+    expect(res.statusCode).toBe(413)
+    expect(res.json().error.message).toContain('MEDIA_DOWNLOAD_MAX_BYTES')
+  })
+
   describe('rich sends', () => {
     const send = (payload: Record<string, unknown>) =>
       app.inject({

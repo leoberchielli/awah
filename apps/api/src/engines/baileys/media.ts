@@ -12,9 +12,40 @@ import { descriptorToMessage, parseMediaDescriptor } from './mapping'
  * Baileys 7 checks the MAC on full downloads, so a truncated or tampered file
  * throws here instead of reaching the integrator.
  */
-export async function downloadBaileysMedia(descriptor: string): Promise<Buffer> {
+export async function downloadBaileysMedia(
+  descriptor: string,
+  limits: { maxBytes: number; signal?: AbortSignal },
+): Promise<Buffer> {
   const message = descriptorToMessage(parseMediaDescriptor(descriptor))
-  return downloadMediaMessage(message, 'buffer', {})
+  const stream = await downloadMediaMessage(message, 'stream', {
+    options: { signal: limits.signal },
+  })
+
+  /*
+   * Read with a ceiling, and stop the transfer the moment it is crossed: the
+   * size was chosen by the sender, and buffering whatever arrives would let
+   * any contact decide how much memory this process spends. The MAC is only
+   * known at the end, so the bytes cannot go out before it — hence the cap.
+   */
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      total += chunk.length
+      if (total > limits.maxBytes) throw new MediaTooLargeError(limits.maxBytes)
+      chunks.push(chunk)
+    }
+  } finally {
+    if (total > limits.maxBytes || limits.signal?.aborted) stream.destroy()
+  }
+  return Buffer.concat(chunks)
+}
+
+export class MediaTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`The media is larger than the ${maxBytes}-byte download limit.`)
+    this.name = 'MediaTooLargeError'
+  }
 }
 
 /** True when the error means the file is gone from the CDN and needs a re-upload. */
