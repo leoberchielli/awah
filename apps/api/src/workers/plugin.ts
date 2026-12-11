@@ -1,10 +1,18 @@
+import { eq, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 import { DEMO_WEBHOOK_PATH } from '../demo/seed'
 import type { Env } from '../env'
 import { IntegrationDispatcher } from '../integrations/dispatcher'
+import { bodyOf, readStoredContent } from '../messaging/content'
 import { OutboxDispatcher } from '../messaging/dispatcher'
-import { purgeExpiredContent, recordMessage, recordStatus } from '../messaging/persistence'
+import { inboundColumns, messageReceivedPayload } from '../messaging/inbound'
+import {
+  markAnnounced,
+  purgeExpiredContent,
+  recordMessage,
+  recordStatus,
+} from '../messaging/persistence'
 import { RetentionResolver } from '../messaging/retention'
 import { RiskRepository } from '../repos/risk'
 import { BudgetTracker } from '../risk/budget'
@@ -31,6 +39,7 @@ declare module 'fastify' {
 export const workersPlugin = fp(
   async (app: FastifyInstance) => {
     const retention = new RetentionResolver(app.db)
+    const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
     app.decorate('retention', retention)
 
     const risk = new RiskEngine({
@@ -42,7 +51,7 @@ export const workersPlugin = fp(
 
     const integrations = new IntegrationDispatcher({
       db: app.db,
-      encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
+      encryptionKey,
       logger: app.log,
       maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
     })
@@ -62,7 +71,7 @@ export const workersPlugin = fp(
      */
     app.sessions.onMessageEvent(async (context, event) => {
       if (event.type === 'message.received') {
-        await recordMessage(app.db, retention, {
+        const recorded = await recordMessage(app.db, retention, {
           orgId: context.orgId,
           sessionId: context.sessionId,
           chatId: event.chatId,
@@ -72,13 +81,28 @@ export const workersPlugin = fp(
           body: event.body,
           fromJid: event.fromJid,
           toJid: event.fromMe ? event.chatId : null,
+          chatIdAlt: event.chatIdAlt,
+          fromJidAlt: event.fromJidAlt,
+          fromPhone: event.fromPhone,
+          pushName: event.pushName,
+          quotedEngineMessageId: event.quotedMessageId,
+          media: event.media,
+          encryptionKey,
+          fromHistory: event.history,
           status: event.fromMe ? 'sent' : 'delivered',
           occurredAt: event.occurredAt,
         })
 
         // An echo of a message sent from another device on the same number is
         // not a "received message" to whoever is integrating.
-        if (event.fromMe) return
+        if (event.fromMe || !recorded) return
+
+        /*
+         * History is stored, not announced: it is found and redelivered on
+         * purpose (POST /v1/sessions/:id/messages/redeliver). And a message
+         * already announced is not announced again when WhatsApp repeats it.
+         */
+        if (event.history || recorded.announcedAt) return
 
         app.metrics.messagesReceived.inc({ session: context.sessionId })
 
@@ -99,20 +123,20 @@ export const workersPlugin = fp(
           occurredAt: event.occurredAt,
         })
 
+        const [row] = await app.db
+          .select(inboundColumns)
+          .from(schema.messages)
+          .where(eq(schema.messages.id, recorded.id))
+          .limit(1)
+        if (!row) return
+
         await emitWebhook(app.db, {
           orgId: context.orgId,
           sessionId: context.sessionId,
           event: 'message.received',
-          data: {
-            sessionId: context.sessionId,
-            messageId: event.engineMessageId,
-            chatId: event.chatId,
-            from: event.fromJid,
-            type: event.messageType,
-            body: event.body,
-            timestamp: event.occurredAt.toISOString(),
-          },
+          data: messageReceivedPayload(row),
         })
+        await markAnnounced(app.db, recorded.id)
         return
       }
 
@@ -176,6 +200,10 @@ export const workersPlugin = fp(
       batchSize: app.env.OUTBOX_BATCH_SIZE,
       maxConcurrent: app.env.OUTBOX_MAX_CONCURRENT,
       stuckAfterMs: app.env.OUTBOX_STUCK_AFTER_MS,
+      media: {
+        maxBytes: app.env.MEDIA_MAX_BYTES,
+        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
+      },
 
       /**
        * Every decision becomes a row in `risk_events`, including the ones that
@@ -211,7 +239,10 @@ export const workersPlugin = fp(
           engineMessageId,
           direction: 'outbound',
           type: job.type,
-          body: typeof job.payload.text === 'string' ? job.payload.text : null,
+          body: (() => {
+            const content = readStoredContent(job.payload)
+            return content ? bodyOf(content) : null
+          })(),
           toJid: job.chatId,
           outboxId: job.id,
           status: 'sent',

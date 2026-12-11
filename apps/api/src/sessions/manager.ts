@@ -15,7 +15,7 @@ import {
   scenarioForSessionName,
   scenarioFromConfig,
 } from '../engines/simulator/scenario'
-import type { EngineAdapter, EngineEvent } from '../engines/types'
+import type { EngineAdapter, EngineEvent, MessageKeyRef } from '../engines/types'
 
 import { badRequest, conflict, notFound } from '../lib/errors'
 import { SessionRepository } from '../repos/sessions'
@@ -48,6 +48,8 @@ export interface SessionManagerDeps {
   encryptionKey: Buffer
   /** Baileys is very noisy; by default it is kept quiet. */
   engineLogLevel: string
+  /** Days of history sync kept by Baileys sessions. */
+  historyDays?: number
   maxReconnectAttempts?: number
   lease: SessionLease
   qrCache: QrCache
@@ -78,6 +80,15 @@ interface RunningSession {
  * `shutdown`, which wave 4 extends to release the lease instead of only closing
  * down.
  */
+/** Operations routed to the node holding the session (see `engineOpAnywhere`). */
+export type EngineOp =
+  | { op: 'checkNumbers'; phones: string[] }
+  | { op: 'profilePicture'; jid: string }
+  | { op: 'listGroups' }
+  | { op: 'markRead'; keys: MessageKeyRef[] }
+  | { op: 'resolvePhone'; jid: string }
+  | { op: 'refreshMedia'; descriptor: string }
+
 export type MessageEventHandler = (
   context: { orgId: string; sessionId: string },
   event: Extract<EngineEvent, { type: 'message.received' | 'message.status' }>,
@@ -313,6 +324,7 @@ export class SessionManager {
           base: { sessionId, component: 'baileys' },
         }),
         onEvent,
+        historyDays: this.deps.historyDays,
       })
       clearAuth = auth.clear
     }
@@ -436,6 +448,9 @@ export class SessionManager {
         return { code: await this.requestPairingCode(orgId, sessionId, phoneNumber) }
       }
 
+      case 'engine':
+        return this.runEngineOp(sessionId, payload as unknown as EngineOp)
+
       default:
         throw new Error(`unknown command: ${command}`)
     }
@@ -557,6 +572,65 @@ export class SessionManager {
       throw conflict('The owner node returned an unexpected response.')
     }
     return code
+  }
+
+  /** Runs an operation against the live adapter on this node. */
+  private async runEngineOp(sessionId: string, op: EngineOp): Promise<unknown> {
+    const adapter = this.running.get(sessionId)?.adapter
+    if (!adapter) throw badRequest('The session is not running.')
+
+    const unsupported = () =>
+      badRequest(`The ${adapter.engine} engine does not support this operation.`)
+
+    switch (op?.op) {
+      case 'checkNumbers':
+        if (!adapter.checkNumbers) throw unsupported()
+        return adapter.checkNumbers(op.phones)
+      case 'profilePicture':
+        if (!adapter.profilePicture) throw unsupported()
+        return { url: await adapter.profilePicture(op.jid) }
+      case 'listGroups':
+        if (!adapter.listGroups) throw unsupported()
+        return adapter.listGroups()
+      case 'markRead':
+        if (!adapter.markRead) throw unsupported()
+        await adapter.markRead(op.keys)
+        return { ok: true }
+      case 'resolvePhone':
+        return { phone: adapter.resolvePhone ? await adapter.resolvePhone(op.jid) : null }
+      case 'refreshMedia':
+        if (!adapter.refreshMedia) throw unsupported()
+        return { descriptor: await adapter.refreshMedia(op.descriptor) }
+      default:
+        throw badRequest('Unknown engine operation.')
+    }
+  }
+
+  /**
+   * An operation that needs the live connection, run on whichever node holds
+   * the session. Same routing as the pairing code: local when the session is
+   * here, over the command bus otherwise.
+   */
+  async engineOpAnywhere<T = unknown>(orgId: string, sessionId: string, op: EngineOp): Promise<T> {
+    if (this.running.has(sessionId)) {
+      return (await this.runEngineOp(sessionId, op)) as T
+    }
+
+    const owner = await this.deps.lease.owner(sessionId)
+    if (!owner || owner === this.deps.nodeId) {
+      throw badRequest('The session is not running. Start it first.')
+    }
+
+    const response = await this.deps.commands.send({
+      sessionId,
+      orgId,
+      command: 'engine',
+      payload: op as unknown as Record<string, unknown>,
+    })
+    if (!response.ok) {
+      throw badRequest(response.error ?? `Node ${owner} could not run the operation.`)
+    }
+    return response.result as T
   }
 
   /** The node that holds the session right now, or null if it is free. */

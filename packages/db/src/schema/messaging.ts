@@ -1,5 +1,6 @@
 import {
   bigserial,
+  boolean,
   index,
   integer,
   jsonb,
@@ -95,13 +96,39 @@ export const messages = pgTable(
 
     fromJid: text('from_jid'),
     toJid: text('to_jid'),
+    /** The other addressing form of the chat and the sender (phone ↔ LID). */
+    chatIdAlt: text('chat_id_alt'),
+    fromJidAlt: text('from_jid_alt'),
+    /**
+     * The sender's number, digits only, resolved from a LID when WhatsApp hid
+     * it. Integrators match people by phone; a LID matches nothing they have.
+     */
+    fromPhone: text('from_phone'),
+    pushName: text('push_name'),
+    quotedEngineMessageId: text('quoted_engine_message_id'),
 
     /** Null once the retention TTL expires. */
     body: text('body'),
+    /**
+     * For inbound media: what the engine needs to download the file again,
+     * encrypted with ENCRYPTION_KEY because it carries the media key. Wiped with
+     * the body when retention expires, which is also when the file stops being
+     * downloadable.
+     */
     mediaRef: text('media_ref'),
     mediaMimeType: text('media_mime_type'),
     mediaSize: integer('media_size'),
+    mediaFileName: text('media_file_name'),
+    mediaSha256: text('media_sha256'),
     contentExpiresAt: timestamp('content_expires_at', { withTimezone: true }),
+
+    /**
+     * Came from history sync rather than live. History is stored to be found
+     * and redelivered, never announced on its own.
+     */
+    fromHistory: boolean('from_history').notNull().default(false),
+    /** When `message.received` was queued for this message; null if never. */
+    announcedAt: timestamp('announced_at', { withTimezone: true }),
 
     outboxId: uuid('outbox_id').references(() => outboxMessages.id, { onDelete: 'set null' }),
 
@@ -113,6 +140,8 @@ export const messages = pgTable(
     unique('messages_engine_id_key').on(t.orgId, t.sessionId, t.engineMessageId),
     index('messages_chat_idx').on(t.orgId, t.chatId, t.occurredAt),
     index('messages_session_time_idx').on(t.sessionId, t.occurredAt),
+    // Redelivery and lookup by sender number.
+    index('messages_from_phone_idx').on(t.orgId, t.fromPhone, t.occurredAt),
     // Used by the content purge job.
     index('messages_retention_idx').on(t.contentExpiresAt),
   ],

@@ -1,5 +1,11 @@
 import type { MessageStatus } from '@awah/db'
-import type { EngineAdapter, EngineCapabilities, EngineEventHandler, SendResult } from '../types'
+import type {
+  EngineAdapter,
+  EngineCapabilities,
+  EngineEventHandler,
+  OutboundContent,
+  SendResult,
+} from '../types'
 import { DEFAULT_SCENARIO, type Scenario } from './scenario'
 
 /**
@@ -39,6 +45,9 @@ export class SimulatorAdapter implements EngineAdapter {
     reactions: true,
     editMessage: true,
     freeformMessaging: true,
+    mediaSend: true,
+    mediaReceive: false,
+    history: false,
   }
 
   private readonly sessionId: string
@@ -128,6 +137,10 @@ export class SimulatorAdapter implements EngineAdapter {
    * the p95 latency chart a flat line and hide every reconciliation bug.
    */
   async sendText(chatId: string, text: string): Promise<SendResult> {
+    return this.send(chatId, { kind: 'text', text })
+  }
+
+  async send(chatId: string, _content: OutboundContent): Promise<SendResult> {
     if (!this.ready) throw new Error('simulator session is not connected')
 
     if (this.random() < this.scenario.sendFailureRate) {
@@ -153,7 +166,6 @@ export class SimulatorAdapter implements EngineAdapter {
       this.ackAfter(engineMessageId, chatId, 'read', deliveredIn + this.latency() * 3)
     }
 
-    void text
     return { engineMessageId, timestamp: sentAt }
   }
 
@@ -208,7 +220,14 @@ export class SimulatorAdapter implements EngineAdapter {
         type: 'message.received',
         engineMessageId: `SIMIN${this.sequence.toString(36).toUpperCase()}`,
         chatId,
+        chatIdAlt: null,
         fromJid: chatId,
+        fromJidAlt: null,
+        fromPhone: chatId.replace(/@.*$/, ''),
+        pushName: null,
+        quotedMessageId: null,
+        media: null,
+        history: false,
         messageType: 'text',
         body: this.scenario.inboundTexts[
           Math.floor(this.random() * this.scenario.inboundTexts.length)

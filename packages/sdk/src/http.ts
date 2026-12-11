@@ -27,6 +27,16 @@ interface RequestOptions {
    */
   idempotente?: boolean
   headers?: Record<string, string>
+  /** Returns the raw bytes instead of parsing JSON. Used by media downloads. */
+  binary?: boolean
+}
+
+/** A file served by the gateway. */
+export interface BinaryResponse {
+  data: Uint8Array
+  contentType: string
+  fileName: string | null
+  sha256: string | null
 }
 
 const RETRY_BASE_MS = 300
@@ -66,7 +76,11 @@ export class HttpClient {
       try {
         const response = await this.send(url, options)
 
-        if (response.ok) return await this.readBody<T>(response)
+        if (response.ok) {
+          return options.binary
+            ? ((await this.readBinary(response)) as T)
+            : await this.readBody<T>(response)
+        }
 
         const error = await this.buildError(response)
 
@@ -119,7 +133,7 @@ export class HttpClient {
         signal: controller.signal,
         headers: {
           authorization: `Bearer ${this.apiKey}`,
-          accept: 'application/json',
+          accept: options.binary ? '*/*' : 'application/json',
           ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
           ...this.headersExtras,
           ...options.headers,
@@ -128,6 +142,17 @@ export class HttpClient {
       })
     } finally {
       clearTimeout(timer)
+    }
+  }
+
+  private async readBinary(response: Response): Promise<BinaryResponse> {
+    const disposition = response.headers.get('content-disposition') ?? ''
+    const match = /filename="([^"]+)"/.exec(disposition)
+    return {
+      data: new Uint8Array(await response.arrayBuffer()),
+      contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+      fileName: match?.[1] ?? null,
+      sha256: response.headers.get('x-awah-media-sha256'),
     }
   }
 

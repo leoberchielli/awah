@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type Redis from 'ioredis'
 import type { ManagerLogger } from '../sessions/manager'
 
-export type SessionCommand = 'stop' | 'logout' | 'pairing-code'
+export type SessionCommand = 'stop' | 'logout' | 'pairing-code' | 'engine'
 
 export interface CommandRequest {
   id: string

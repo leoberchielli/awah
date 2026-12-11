@@ -110,6 +110,9 @@ export async function sessionRoutes(app: FastifyInstance) {
                   reactions: true,
                   editMessage: true,
                   freeformMessaging: true,
+                  mediaSend: true,
+                  mediaReceive: false,
+                  history: false,
                 },
               },
             ]
@@ -126,6 +129,9 @@ export async function sessionRoutes(app: FastifyInstance) {
             reactions: true,
             editMessage: true,
             freeformMessaging: true,
+            mediaSend: true,
+            mediaReceive: true,
+            history: true,
           },
         },
         {
@@ -141,6 +147,9 @@ export async function sessionRoutes(app: FastifyInstance) {
             editMessage: false,
             // Outside the 24 h window, only a Meta-approved template.
             freeformMessaging: false,
+            mediaSend: true,
+            mediaReceive: false,
+            history: false,
           },
         },
         { engine: 'wwebjs' as const, available: false, capabilities: null },

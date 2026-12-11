@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest'
+import {
+  bodyOf,
+  messageTypeOf,
+  readStoredContent,
+  resolveMedia,
+  textLengthOf,
+  toOutboundContent,
+} from '../src/messaging/content'
+import { messageReceivedPayload } from '../src/messaging/inbound'
+import { safeFileName } from '../src/modules/chats/routes'
+
+const noPrivate = { maxBytes: 1024, allowPrivate: false }
+
+describe('stored content', () => {
+  /** Rows queued before media existed must keep being delivered. */
+  it('reads the legacy { text } payload as a text send', () => {
+    expect(readStoredContent({ text: 'oi' })).toEqual({ kind: 'text', text: 'oi' })
+    expect(
+      readStoredContent({ content: { kind: 'location', latitude: 1, longitude: 2 } }),
+    ).toMatchObject({
+      kind: 'location',
+    })
+    expect(readStoredContent({})).toBeNull()
+  })
+
+  it('times typing against the text or the caption', () => {
+    expect(textLengthOf({ kind: 'text', text: 'abcd' })).toBe(4)
+    expect(textLengthOf({ kind: 'image', media: { base64: 'AA==' }, caption: 'abc' })).toBe(3)
+    expect(textLengthOf({ kind: 'sticker', media: { base64: 'AA==' } })).toBe(0)
+  })
+
+  it('maps kinds to the message type column', () => {
+    expect(
+      messageTypeOf({ kind: 'edit', text: 'x', target: { chatId: 'c', id: 'i', fromMe: true } }),
+    ).toBe('text')
+    expect(messageTypeOf({ kind: 'delete', target: { chatId: 'c', id: 'i', fromMe: true } })).toBe(
+      'system',
+    )
+    expect(messageTypeOf({ kind: 'document', media: { base64: 'AA==' } })).toBe('document')
+  })
+
+  it('keeps a readable body for history', () => {
+    expect(bodyOf({ kind: 'contact', displayName: 'Ana', vcard: 'v' })).toBe('Ana')
+    expect(bodyOf({ kind: 'document', media: { base64: 'AA==' } })).toBeNull()
+  })
+})
+
+describe('resolveMedia', () => {
+  it('decodes base64 and enforces the size ceiling', async () => {
+    const small = await resolveMedia(
+      { base64: Buffer.from('hello').toString('base64'), mimeType: 'text/plain' },
+      noPrivate,
+    )
+    expect(small.data.toString()).toBe('hello')
+
+    const big = Buffer.alloc(2048).toString('base64')
+    await expect(resolveMedia({ base64: big, mimeType: 'image/png' }, noPrivate)).rejects.toThrow(
+      /limit/,
+    )
+  })
+
+  /** The server fetches the URL, so a private address is an SSRF. */
+  it('refuses private addresses unless the instance allows them', async () => {
+    await expect(resolveMedia({ url: 'http://127.0.0.1/x.png' }, noPrivate)).rejects.toThrow()
+    await expect(
+      resolveMedia({ url: 'http://169.254.169.254/latest' }, noPrivate),
+    ).rejects.toThrow()
+  })
+
+  it('downloads with redirects refused, reads the type from the response and caps the size', async () => {
+    let seenRedirect: RequestInit['redirect']
+    const fetchImpl = (async (_url: URL, init?: RequestInit) => {
+      seenRedirect = init?.redirect
+      return new Response('png-bytes', { headers: { 'content-type': 'image/png; charset=binary' } })
+    }) as unknown as typeof fetch
+
+    const media = await resolveMedia(
+      { url: 'http://10.0.0.5/files/recibo.png' },
+      { maxBytes: 1024, allowPrivate: true, fetchImpl },
+    )
+    expect(seenRedirect).toBe('error')
+    expect(media).toMatchObject({ mimeType: 'image/png', fileName: 'recibo.png' })
+    expect(media.data.toString()).toBe('png-bytes')
+
+    const tooBig = (async () => new Response('x'.repeat(4096))) as unknown as typeof fetch
+    await expect(
+      resolveMedia(
+        { url: 'http://10.0.0.5/big' },
+        { maxBytes: 1024, allowPrivate: true, fetchImpl: tooBig },
+      ),
+    ).rejects.toThrow(/limit/)
+  })
+
+  it('a stored image becomes engine content with the bytes in place', async () => {
+    const outbound = await toOutboundContent(
+      {
+        kind: 'image',
+        media: { base64: Buffer.from('img').toString('base64'), mimeType: 'image/jpeg' },
+        caption: 'c',
+      },
+      noPrivate,
+    )
+    expect(outbound).toMatchObject({
+      kind: 'image',
+      caption: 'c',
+      media: { mimeType: 'image/jpeg' },
+    })
+  })
+})
+
+describe('message.received payload', () => {
+  const row = {
+    id: 'row',
+    sessionId: 'sess',
+    engineMessageId: 'ABC/1',
+    chatId: '123@lid',
+    chatIdAlt: '5511999998888@s.whatsapp.net',
+    fromJid: '123@lid',
+    fromJidAlt: '5511999998888@s.whatsapp.net',
+    fromPhone: '5511999998888',
+    pushName: 'Ana',
+    type: 'image',
+    body: 'almoço',
+    quotedEngineMessageId: null,
+    mediaRef: 'sealed',
+    mediaMimeType: 'image/jpeg',
+    mediaSize: 10,
+    mediaFileName: null,
+    mediaSha256: 'c2hh',
+    fromHistory: true,
+    occurredAt: new Date('2026-12-01T12:00:00Z'),
+  }
+
+  it('carries the resolved number and a download path, never the descriptor', () => {
+    const payload = messageReceivedPayload(row, { redelivered: true })
+    expect(payload).toMatchObject({
+      fromPhone: '5511999998888',
+      hasMedia: true,
+      history: true,
+      redelivered: true,
+      media: { path: '/v1/sessions/sess/messages/ABC%2F1/media', mimeType: 'image/jpeg' },
+    })
+    expect(JSON.stringify(payload)).not.toContain('sealed')
+  })
+
+  it('announces no media once retention erased it', () => {
+    expect(messageReceivedPayload({ ...row, mediaRef: null })).toMatchObject({
+      hasMedia: false,
+      media: null,
+    })
+  })
+})
+
+describe('safeFileName', () => {
+  it('strips paths, quotes and control characters', () => {
+    expect(safeFileName('../../etc/"passwd"\r\n', 'f.bin')).toBe('passwd')
+    expect(safeFileName(null, 'f.bin')).toBe('f.bin')
+    expect(safeFileName('C:\\temp\\nota.pdf', 'f.bin')).toBe('nota.pdf')
+  })
+})

@@ -4,6 +4,12 @@ import type { RiskDecision, RiskEngine } from '../risk/engine'
 import type { ManagerLogger, SessionManager } from '../sessions/manager'
 import { annotate, withSpan } from '../telemetry/tracing'
 import {
+  type MediaFetchOptions,
+  readStoredContent,
+  textLengthOf,
+  toOutboundContent,
+} from './content'
+import {
   type ClaimedJob,
   claimOutbox,
   hold,
@@ -33,6 +39,8 @@ export interface DispatcherDeps {
   onDead: (job: ClaimedJob, error: string) => Promise<void>
   /** Records the risk engine's decision for auditing. */
   onRiskDecision: (job: ClaimedJob, decision: RiskDecision) => Promise<void>
+  /** Size ceiling and SSRF policy for media fetched from a URL at send time. */
+  media: MediaFetchOptions
 }
 
 function sleep(ms: number): Promise<void> {
@@ -162,9 +170,9 @@ export class OutboxDispatcher {
       return
     }
 
-    const text = typeof job.payload.text === 'string' ? job.payload.text : null
-    if (!text) {
-      await markFailed(this.deps.db, job.id, 'payload has no text field', 0)
+    const content = readStoredContent(job.payload)
+    if (!content) {
+      await markFailed(this.deps.db, job.id, 'payload has no content', 0)
       return
     }
 
@@ -179,7 +187,7 @@ export class OutboxDispatcher {
     const decision = await this.deps.risk.evaluate({
       sessionId: job.sessionId,
       chatId: job.chatId,
-      textLength: text.length,
+      textLength: textLengthOf(content),
       bypass,
     })
 
@@ -218,7 +226,10 @@ export class OutboxDispatcher {
         return
       }
 
-      const result = await adapter.sendText(job.chatId, text)
+      // Media is fetched here, after the risk engine's wait: a URL that answers
+      // slowly costs this slot, never the HTTP request that queued the send.
+      const outbound = await toOutboundContent(content, this.deps.media)
+      const result = await adapter.send(job.chatId, outbound)
       await markSent(this.deps.db, job.id, result.engineMessageId)
       await this.deps.risk.recordSent(
         job.sessionId,

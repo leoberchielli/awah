@@ -1,0 +1,369 @@
+import { and, eq, schema } from '@awah/db'
+import type { FastifyInstance } from 'fastify'
+import type { ZodTypeProvider } from 'fastify-type-provider-zod'
+import { z } from 'zod'
+import { type AuthContext, requireAuth } from '../../auth/plugin'
+import { downloadBaileysMedia, isExpiredMediaError } from '../../engines/baileys/media'
+import type { GroupSummary, MessageKeyRef, NumberCheck } from '../../engines/types'
+import { decrypt, encrypt } from '../../lib/crypto'
+import { badRequest, notFound } from '../../lib/errors'
+import { findForRedelivery, messageReceivedPayload } from '../../messaging/inbound'
+import { markAnnounced } from '../../messaging/persistence'
+import { SessionRepository } from '../../repos/sessions'
+import { emitWebhook } from '../../webhooks/emit'
+import { normalizeChatId } from '../messages/routes'
+
+function assertInScope(auth: AuthContext, sessionId: string): void {
+  if (auth.sessionScope && !auth.sessionScope.includes(sessionId)) {
+    throw notFound('Session not found.')
+  }
+}
+
+/** A file name safe for Content-Disposition: no path, no quotes, no control characters. */
+export function safeFileName(name: string | null, fallback: string): string {
+  const base = (name ?? '').split(/[\\/]/).pop() ?? ''
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
+  const cleaned = base.replace(/[\u0000-\u001f\u007f"]/g, '').trim()
+  return cleaned.slice(0, 200) || fallback
+}
+
+const EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'video/mp4': 'mp4',
+  'audio/ogg': 'ogg',
+  'audio/mpeg': 'mp3',
+  'application/pdf': 'pdf',
+}
+
+/**
+ * Conversation-level routes: what a gateway needs around messages beyond
+ * sending them — downloading received media, redelivering what an outage
+ * swallowed, read receipts, number checks, groups.
+ */
+export async function chatRoutes(app: FastifyInstance) {
+  const route = app.withTypeProvider<ZodTypeProvider>()
+  const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
+
+  async function loadSession(auth: AuthContext, sessionId: string) {
+    assertInScope(auth, sessionId)
+    const session = await new SessionRepository(app.db, auth.orgId).findById(sessionId)
+    if (!session) throw notFound('Session not found.')
+    return session
+  }
+
+  route.get(
+    '/v1/sessions/:id/messages/:messageId/media',
+    {
+      preHandler: app.requirePermission('message:read'),
+      schema: {
+        tags: ['messages'],
+        summary: 'Download received media',
+        description:
+          "Streams the photo, video, audio, document or sticker of a received message, decrypted. Works on any replica; when WhatsApp has already dropped the file from its CDN, the session asks the sender's phone to upload it again. 404 once retention has erased the content.",
+        params: z.object({ id: z.string().uuid(), messageId: z.string().min(1).max(200) }),
+      },
+    },
+    async (request, reply) => {
+      const auth = requireAuth(request)
+      const session = await loadSession(auth, request.params.id)
+      if (session.engine !== 'baileys') {
+        throw badRequest(`Media download is not available for the ${session.engine} engine.`)
+      }
+
+      const [row] = await app.db
+        .select({
+          id: schema.messages.id,
+          mediaRef: schema.messages.mediaRef,
+          mimeType: schema.messages.mediaMimeType,
+          fileName: schema.messages.mediaFileName,
+          sha256: schema.messages.mediaSha256,
+        })
+        .from(schema.messages)
+        .where(
+          and(
+            eq(schema.messages.orgId, auth.orgId),
+            eq(schema.messages.sessionId, session.id),
+            eq(schema.messages.engineMessageId, request.params.messageId),
+          ),
+        )
+        .limit(1)
+
+      if (!row?.mediaRef) {
+        throw notFound('No downloadable media for this message (none, or erased by retention).')
+      }
+
+      let descriptor = decrypt(row.mediaRef, encryptionKey)
+      let data: Buffer
+      try {
+        data = await downloadBaileysMedia(descriptor)
+      } catch (error) {
+        if (!isExpiredMediaError(error)) throw error
+        const refreshed = await app.sessions.engineOpAnywhere<{ descriptor: string }>(
+          auth.orgId,
+          session.id,
+          { op: 'refreshMedia', descriptor },
+        )
+        descriptor = refreshed.descriptor
+        await app.db
+          .update(schema.messages)
+          .set({ mediaRef: encrypt(descriptor, encryptionKey), updatedAt: new Date() })
+          .where(eq(schema.messages.id, row.id))
+        data = await downloadBaileysMedia(descriptor)
+      }
+
+      const mimeType = row.mimeType ?? 'application/octet-stream'
+      const extension = EXTENSIONS[mimeType.split(';')[0]?.trim() ?? ''] ?? 'bin'
+      const fileName = safeFileName(row.fileName, `${request.params.messageId}.${extension}`)
+
+      void reply
+        .header('content-type', mimeType)
+        .header('content-length', data.length)
+        .header('content-disposition', `attachment; filename="${fileName}"`)
+        .header('cache-control', 'private, no-store')
+      if (row.sha256) void reply.header('x-awah-media-sha256', row.sha256)
+      return reply.send(data)
+    },
+  )
+
+  route.post(
+    '/v1/sessions/:id/messages/redeliver',
+    {
+      preHandler: app.requirePermission('message:send'),
+      schema: {
+        tags: ['messages'],
+        summary: 'Redeliver received messages',
+        description:
+          'Queues `message.received` again for inbound messages in a window — by default only those that were never announced, which after an outage are the ones history sync brought back. Each redelivery carries `redelivered: true`. Use `dryRun` to see what would go out.',
+        params: z.object({ id: z.string().uuid() }),
+        body: z.object({
+          since: z.coerce.date(),
+          until: z.coerce.date().optional(),
+          chatId: z.string().optional(),
+          fromPhone: z
+            .string()
+            .regex(/^\d{6,20}$/)
+            .optional(),
+          onlyUnannounced: z.boolean().default(true),
+          dryRun: z.boolean().default(false),
+          limit: z.number().int().min(1).max(1000).default(200),
+        }),
+        response: {
+          200: z.object({
+            count: z.number(),
+            dryRun: z.boolean(),
+            messages: z.array(
+              z.object({
+                messageId: z.string(),
+                chatId: z.string(),
+                fromPhone: z.string().nullable(),
+                type: z.string(),
+                hasMedia: z.boolean(),
+                history: z.boolean(),
+                timestamp: z.string(),
+              }),
+            ),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const auth = requireAuth(request)
+      const session = await loadSession(auth, request.params.id)
+      const body = request.body
+
+      const rows = await findForRedelivery(app.db, {
+        orgId: auth.orgId,
+        sessionId: session.id,
+        since: body.since,
+        until: body.until,
+        chatId: body.chatId ? normalizeChatId(body.chatId) : undefined,
+        fromPhone: body.fromPhone,
+        onlyUnannounced: body.onlyUnannounced,
+        limit: body.limit,
+      })
+
+      if (!body.dryRun) {
+        for (const row of rows) {
+          await emitWebhook(app.db, {
+            orgId: auth.orgId,
+            sessionId: session.id,
+            event: 'message.received',
+            data: messageReceivedPayload(row, { redelivered: true }),
+          })
+          await markAnnounced(app.db, row.id)
+        }
+      }
+
+      return {
+        count: rows.length,
+        dryRun: body.dryRun,
+        messages: rows.map((row) => ({
+          messageId: row.engineMessageId,
+          chatId: row.chatId,
+          fromPhone: row.fromPhone,
+          type: row.type,
+          hasMedia: row.mediaRef !== null,
+          history: row.fromHistory,
+          timestamp: row.occurredAt.toISOString(),
+        })),
+      }
+    },
+  )
+
+  route.post(
+    '/v1/sessions/:id/chats/:chatId/read',
+    {
+      preHandler: app.requirePermission('message:send'),
+      schema: {
+        tags: ['messages'],
+        summary: 'Mark messages as read',
+        description:
+          'Sends read receipts (blue ticks). Without `messageIds`, marks the last 50 received messages of the chat.',
+        params: z.object({ id: z.string().uuid(), chatId: z.string().min(3) }),
+        body: z
+          .object({ messageIds: z.array(z.string().min(1).max(200)).max(200).optional() })
+          .default({}),
+        response: { 200: z.object({ marked: z.number() }) },
+      },
+    },
+    async (request) => {
+      const auth = requireAuth(request)
+      const session = await loadSession(auth, request.params.id)
+      const chatId = normalizeChatId(request.params.chatId)
+
+      const conditions = [
+        eq(schema.messages.orgId, auth.orgId),
+        eq(schema.messages.sessionId, session.id),
+        eq(schema.messages.chatId, chatId),
+        eq(schema.messages.direction, 'inbound'),
+      ]
+      const rows = await app.db
+        .select({ id: schema.messages.engineMessageId, fromJid: schema.messages.fromJid })
+        .from(schema.messages)
+        .where(and(...conditions))
+        .orderBy(schema.messages.occurredAt)
+        .limit(request.body.messageIds ? 1000 : 50)
+
+      const wanted = request.body.messageIds ? new Set(request.body.messageIds) : null
+      const isGroup = chatId.endsWith('@g.us')
+      const keys: MessageKeyRef[] = rows
+        .filter((row) => !wanted || wanted.has(row.id))
+        .map((row) => ({
+          chatId,
+          id: row.id,
+          fromMe: false,
+          ...(isGroup && row.fromJid ? { participant: row.fromJid } : {}),
+        }))
+
+      if (keys.length > 0) {
+        await app.sessions.engineOpAnywhere(auth.orgId, session.id, { op: 'markRead', keys })
+      }
+      return { marked: keys.length }
+    },
+  )
+
+  route.get(
+    '/v1/sessions/:id/contacts/check',
+    {
+      preHandler: app.requirePermission('message:read'),
+      schema: {
+        tags: ['contacts'],
+        summary: 'Check numbers on WhatsApp',
+        description:
+          'Whether each number has WhatsApp, with its JID and, when known, its LID. Use it before a first send: messaging numbers that do not exist is a classic ban signal.',
+        params: z.object({ id: z.string().uuid() }),
+        querystring: z.object({
+          phones: z
+            .string()
+            .min(6)
+            .describe('Comma-separated numbers with country code, up to 50.'),
+        }),
+        response: {
+          200: z.object({
+            results: z.array(
+              z.object({
+                phone: z.string(),
+                exists: z.boolean(),
+                jid: z.string().nullable(),
+                lid: z.string().nullable(),
+              }),
+            ),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const auth = requireAuth(request)
+      const session = await loadSession(auth, request.params.id)
+      const phones = request.query.phones
+        .split(',')
+        .map((p) => p.replace(/\D/g, ''))
+        .filter((p) => p.length >= 8)
+      if (phones.length === 0 || phones.length > 50) {
+        throw badRequest('Give between 1 and 50 numbers with country code.')
+      }
+      const results = await app.sessions.engineOpAnywhere<NumberCheck[]>(auth.orgId, session.id, {
+        op: 'checkNumbers',
+        phones,
+      })
+      return { results }
+    },
+  )
+
+  route.get(
+    '/v1/sessions/:id/contacts/:jid/picture',
+    {
+      preHandler: app.requirePermission('message:read'),
+      schema: {
+        tags: ['contacts'],
+        summary: 'Profile picture URL',
+        description: 'Null when there is none or the privacy settings hide it. The URL expires.',
+        params: z.object({ id: z.string().uuid(), jid: z.string().min(3) }),
+        response: { 200: z.object({ url: z.string().nullable() }) },
+      },
+    },
+    async (request) => {
+      const auth = requireAuth(request)
+      const session = await loadSession(auth, request.params.id)
+      return app.sessions.engineOpAnywhere<{ url: string | null }>(auth.orgId, session.id, {
+        op: 'profilePicture',
+        jid: normalizeChatId(request.params.jid),
+      })
+    },
+  )
+
+  route.get(
+    '/v1/sessions/:id/groups',
+    {
+      preHandler: app.requirePermission('message:read'),
+      schema: {
+        tags: ['contacts'],
+        summary: 'Groups the number is in',
+        params: z.object({ id: z.string().uuid() }),
+        response: {
+          200: z.object({
+            groups: z.array(
+              z.object({
+                id: z.string(),
+                subject: z.string(),
+                size: z.number(),
+                owner: z.string().nullable(),
+                announce: z.boolean(),
+              }),
+            ),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const auth = requireAuth(request)
+      const session = await loadSession(auth, request.params.id)
+      const groups = await app.sessions.engineOpAnywhere<GroupSummary[]>(auth.orgId, session.id, {
+        op: 'listGroups',
+      })
+      return { groups }
+    },
+  )
+}

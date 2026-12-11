@@ -92,6 +92,35 @@ const envSchema = z.object({
     .max(64 * 1024 * 1024)
     .default(1_048_576),
 
+  /**
+   * Ceiling on a send that carries media in base64. Applies only to
+   * `POST /v1/sessions/:id/messages`, so every other route keeps the 1 MiB
+   * default. 24 MiB fits a 16 MiB file plus the base64 overhead.
+   */
+  MEDIA_BODY_LIMIT_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(128 * 1024 * 1024)
+    .default(24 * 1024 * 1024),
+
+  /**
+   * Largest media file the gateway fetches from a URL or accepts in base64.
+   * WhatsApp itself caps images and video at 16 MiB and documents at 100 MiB.
+   */
+  MEDIA_MAX_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(100 * 1024 * 1024)
+    .default(16 * 1024 * 1024),
+
+  /**
+   * Days of history sync kept after pairing or reconnecting. It is what makes
+   * redelivery possible after an outage; zero turns it off.
+   */
+  HISTORY_SYNC_DAYS: z.coerce.number().int().min(0).max(90).default(14),
+
   SESSION_TTL_HOURS: z.coerce.number().int().positive().default(168),
 
   /**

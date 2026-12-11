@@ -3,20 +3,47 @@ import makeWASocket, {
   type ConnectionState,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
+  type WAMessage,
   type WASocket,
 } from 'baileys'
 import type { Logger } from 'pino'
 import { badRequest } from '../../lib/errors'
 import { describeDisconnect, statusCodeFromError } from '../disconnect'
-import type { EngineAdapter, EngineCapabilities, EngineEventHandler, SendResult } from '../types'
+import type {
+  EngineAdapter,
+  EngineCapabilities,
+  EngineEventHandler,
+  GroupSummary,
+  InboundMessage,
+  MessageKeyRef,
+  NumberCheck,
+  OutboundContent,
+  SendResult,
+} from '../types'
 import type { PostgresAuthState } from './auth-state'
-import { extractContent, mapStatus, toDate } from './mapping'
+import {
+  extractContent,
+  extractMedia,
+  mapStatus,
+  phoneOfJid,
+  quotedMessageId,
+  senderOf,
+  toBaileysContent,
+  toDate,
+} from './mapping'
+import { refreshMediaDescriptor } from './media'
 
 export interface BaileysAdapterDeps {
   sessionId: string
   authState: PostgresAuthState
   logger: Logger
   onEvent: EngineEventHandler
+  /**
+   * How far back history sync is kept, in days. Zero turns it off. History
+   * messages are stored, never announced: they exist so that whatever arrived
+   * while the session was down can be found and redelivered on purpose.
+   */
+  historyDays?: number
 }
 
 const CAPABILITIES: EngineCapabilities = {
@@ -28,6 +55,9 @@ const CAPABILITIES: EngineCapabilities = {
   reactions: true,
   editMessage: true,
   freeformMessaging: true,
+  mediaSend: true,
+  mediaReceive: true,
+  history: true,
 }
 
 /** `5511999999999:12@s.whatsapp.net` → `5511999999999`. */
@@ -93,31 +123,22 @@ export class BaileysAdapter implements EngineAdapter {
 
     /**
      * `notify` is messages arriving right now. The other types (`append`,
-     * `prepend`) are history sync, which a gateway must not treat as a new
-     * message — otherwise every reconnect would fire webhooks for old
-     * conversations.
+     * `prepend`) are history, which a gateway must not treat as a new message —
+     * otherwise every reconnect would fire webhooks for old conversations. They
+     * are still kept, flagged as history, so they can be redelivered on demand.
      */
     this.socket.ev.on('messages.upsert', ({ messages, type }) => {
-      if (type !== 'notify') return
+      const history = type !== 'notify'
+      for (const message of messages) this.emitMessage(message, history)
+    })
 
-      for (const message of messages) {
-        const chatId = message.key?.remoteJid
-        const engineMessageId = message.key?.id
-        if (!chatId || !engineMessageId) continue
-
-        const content = extractContent(message.message)
-
-        this.deps.onEvent({
-          type: 'message.received',
-          engineMessageId,
-          chatId,
-          fromJid: message.key.participant ?? (message.key.fromMe ? null : chatId),
-          messageType: content.type,
-          body: content.body,
-          fromMe: Boolean(message.key.fromMe),
-          occurredAt: toDate(message.messageTimestamp),
-        })
-      }
+    /**
+     * Recent history WhatsApp pushes after pairing and reconnecting. It is the
+     * only way back to what arrived while the device was gone: a re-pair after
+     * `device_removed` brings the last days of every chat through here.
+     */
+    this.socket.ev.on('messaging-history.set', ({ messages }) => {
+      for (const message of messages) this.emitMessage(message, true)
     })
 
     this.socket.ev.on('messages.update', (updates) => {
@@ -134,6 +155,56 @@ export class BaileysAdapter implements EngineAdapter {
         })
       }
     })
+  }
+
+  private emitMessage(message: WAMessage, history: boolean): void {
+    const key = message.key
+    const chatId = key?.remoteJid
+    const engineMessageId = key?.id
+    if (!key || !chatId || !engineMessageId) return
+    // Status broadcasts are not conversations.
+    if (chatId === 'status@broadcast') return
+
+    const occurredAt = toDate(message.messageTimestamp)
+    if (history) {
+      const days = this.deps.historyDays ?? 14
+      if (days <= 0) return
+      if (Date.now() - occurredAt.getTime() > days * 86_400_000) return
+    }
+
+    const content = extractContent(message.message)
+    // Protocol noise (key distribution, revocations, receipts) carries nothing.
+    if (content.type === 'system' && !message.message) return
+
+    const sender = senderOf(key)
+    const event: InboundMessage = {
+      engineMessageId,
+      chatId,
+      chatIdAlt: key.remoteJidAlt ?? null,
+      fromJid: sender.fromJid,
+      fromJidAlt: sender.fromJidAlt,
+      fromPhone: sender.phone,
+      pushName: message.pushName ?? null,
+      messageType: content.type,
+      body: content.body,
+      quotedMessageId: quotedMessageId(message.message),
+      media: extractMedia(key, message.message),
+      fromMe: Boolean(key.fromMe),
+      history,
+      occurredAt,
+    }
+
+    if (event.fromPhone || !event.fromJid || event.fromMe) {
+      this.deps.onEvent({ type: 'message.received', ...event })
+      return
+    }
+
+    // Only a LID: ask the mapping Baileys learned from traffic for the number.
+    void this.resolvePhone(event.fromJid)
+      .catch(() => null)
+      .then((phone) => {
+        this.deps.onEvent({ type: 'message.received', ...event, fromPhone: phone ?? null })
+      })
   }
 
   private handleConnectionUpdate(update: Partial<ConnectionState>): void {
@@ -233,11 +304,91 @@ export class BaileysAdapter implements EngineAdapter {
       throw badRequest('The session is not connected.')
     }
 
-    const sent = await this.socket.sendMessage(chatId, { text })
+    return this.send(chatId, { kind: 'text', text })
+  }
+
+  async send(chatId: string, content: OutboundContent): Promise<SendResult> {
+    const socket = this.readySocket()
+    const { message, options } = toBaileysContent(content)
+
+    const sent = await socket.sendMessage(chatId, message, options)
     if (!sent?.key?.id) {
       throw new Error('the engine did not return a message id')
     }
 
     return { engineMessageId: sent.key.id, timestamp: new Date() }
+  }
+
+  async checkNumbers(phones: string[]): Promise<NumberCheck[]> {
+    const socket = this.readySocket()
+    const digits = phones.map((phone) => phone.replace(/\D/g, '')).filter(Boolean)
+    if (digits.length === 0) return []
+
+    const found = (await socket.onWhatsApp(...digits)) ?? []
+    return Promise.all(
+      digits.map(async (phone) => {
+        const hit = found.find((entry) => phoneOfJid(entry.jid) === phone)
+        const jid = hit?.exists ? hit.jid : null
+        const lid = jid
+          ? await socket.signalRepository.lidMapping.getLIDForPN(jid).catch(() => null)
+          : null
+        return { phone, exists: Boolean(hit?.exists), jid, lid: lid ?? null }
+      }),
+    )
+  }
+
+  async profilePicture(jid: string): Promise<string | null> {
+    const socket = this.readySocket()
+    try {
+      return (await socket.profilePictureUrl(jid, 'image')) ?? null
+    } catch {
+      // No picture, or the privacy settings hide it: both read as "none".
+      return null
+    }
+  }
+
+  async listGroups(): Promise<GroupSummary[]> {
+    const socket = this.readySocket()
+    const groups = await socket.groupFetchAllParticipating()
+    return Object.values(groups).map((group) => ({
+      id: group.id,
+      subject: group.subject,
+      size: group.size ?? group.participants?.length ?? 0,
+      owner: group.ownerPn ?? group.owner ?? null,
+      announce: Boolean(group.announce),
+    }))
+  }
+
+  async markRead(keys: MessageKeyRef[]): Promise<void> {
+    const socket = this.readySocket()
+    await socket.readMessages(
+      keys.map((ref) => ({
+        remoteJid: ref.chatId,
+        id: ref.id,
+        fromMe: ref.fromMe,
+        ...(ref.participant ? { participant: ref.participant } : {}),
+      })),
+    )
+  }
+
+  async resolvePhone(jid: string): Promise<string | null> {
+    const direct = phoneOfJid(jid)
+    if (direct) return direct
+    if (!this.socket || !jid.endsWith('@lid')) return null
+    const pn = await this.socket.signalRepository.lidMapping.getPNForLID(jid)
+    return phoneOfJid(pn)
+  }
+
+  async refreshMedia(descriptor: string): Promise<string> {
+    const socket = this.readySocket()
+    return refreshMediaDescriptor(descriptor, (message) => socket.updateMediaMessage(message))
+  }
+
+  private readySocket(): WASocket {
+    if (!this.socket) throw badRequest('The session is not connected.')
+    if (!this.isReady()) {
+      throw badRequest('The session is not paired. Finish pairing before sending.')
+    }
+    return this.socket
   }
 }

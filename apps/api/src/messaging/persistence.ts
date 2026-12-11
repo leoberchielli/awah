@@ -1,5 +1,7 @@
 import { and, type Database, eq, type MessageStatus, type MessageType, schema, sql } from '@awah/db'
 import { isStatusAdvance } from '../engines/baileys/mapping'
+import type { InboundMedia } from '../engines/types'
+import { encrypt } from '../lib/crypto'
 import { applyRetention, type RetentionResolver } from './retention'
 
 export interface RecordMessageInput {
@@ -15,6 +17,22 @@ export interface RecordMessageInput {
   outboxId?: string | null
   status: MessageStatus
   occurredAt: Date
+  chatIdAlt?: string | null
+  fromJidAlt?: string | null
+  fromPhone?: string | null
+  pushName?: string | null
+  quotedEngineMessageId?: string | null
+  fromHistory?: boolean
+  /** Inbound media. Its descriptor is sealed with `encryptionKey` before writing. */
+  media?: InboundMedia | null
+  encryptionKey?: Buffer
+}
+
+export interface RecordedMessage {
+  id: string
+  /** Set when `message.received` was already queued for this message. */
+  announcedAt: Date | null
+  fromHistory: boolean
 }
 
 /**
@@ -28,9 +46,21 @@ export async function recordMessage(
   db: Database,
   retention: RetentionResolver,
   input: RecordMessageInput,
-): Promise<string | null> {
+): Promise<RecordedMessage | null> {
   const days = await retention.retentionDays(input.orgId)
   const decision = applyRetention(input.body, days, input.occurredAt)
+
+  /*
+   * The media descriptor follows the same retention as the body: with
+   * retention 0 nothing that could fetch the content is ever written, and once
+   * the body expires the file stops being downloadable too.
+   */
+  const keepsContent = days !== 0
+  const media = input.media ?? null
+  const mediaRef =
+    media && keepsContent && input.encryptionKey
+      ? encrypt(media.descriptor, input.encryptionKey)
+      : null
 
   const [row] = await db
     .insert(schema.messages)
@@ -44,18 +74,56 @@ export async function recordMessage(
       status: input.status,
       fromJid: input.fromJid ?? null,
       toJid: input.toJid ?? null,
+      chatIdAlt: input.chatIdAlt ?? null,
+      fromJidAlt: input.fromJidAlt ?? null,
+      fromPhone: input.fromPhone ?? null,
+      pushName: input.pushName ?? null,
+      quotedEngineMessageId: input.quotedEngineMessageId ?? null,
       body: decision.body,
+      mediaRef,
+      mediaMimeType: media?.mimeType ?? null,
+      mediaSize: media?.size ?? null,
+      mediaFileName: media?.fileName ?? null,
+      mediaSha256: media?.sha256 ?? null,
       contentExpiresAt: decision.contentExpiresAt,
+      fromHistory: input.fromHistory ?? false,
       outboxId: input.outboxId ?? null,
       occurredAt: input.occurredAt,
     })
     .onConflictDoUpdate({
       target: [schema.messages.orgId, schema.messages.sessionId, schema.messages.engineMessageId],
-      set: { updatedAt: new Date() },
+      /*
+       * The same message arrives again on reconnects and through history sync.
+       * What the first copy lacked is filled in, nothing it had is overwritten:
+       * a live arrival also clears the history flag, so a message first seen in
+       * history and then live still gets announced.
+       */
+      set: {
+        updatedAt: new Date(),
+        fromPhone: sql`coalesce(${schema.messages.fromPhone}, excluded.from_phone)`,
+        pushName: sql`coalesce(${schema.messages.pushName}, excluded.push_name)`,
+        chatIdAlt: sql`coalesce(${schema.messages.chatIdAlt}, excluded.chat_id_alt)`,
+        fromJidAlt: sql`coalesce(${schema.messages.fromJidAlt}, excluded.from_jid_alt)`,
+        mediaRef: sql`coalesce(${schema.messages.mediaRef}, excluded.media_ref)`,
+        fromHistory: sql`${schema.messages.fromHistory} AND excluded.from_history`,
+      },
     })
-    .returning({ id: schema.messages.id })
+    .returning({
+      id: schema.messages.id,
+      announcedAt: schema.messages.announcedAt,
+      fromHistory: schema.messages.fromHistory,
+    })
 
-  return row?.id ?? null
+  return row ?? null
+}
+
+/** Marks that `message.received` was queued, so redelivery can tell what never went out. */
+export async function markAnnounced(
+  db: Database,
+  messageId: string,
+  at = new Date(),
+): Promise<void> {
+  await db.update(schema.messages).set({ announcedAt: at }).where(eq(schema.messages.id, messageId))
 }
 
 /**
@@ -125,6 +193,7 @@ export async function purgeExpiredContent(db: Database, limit = 1000): Promise<n
     UPDATE messages
     SET body = NULL,
         media_ref = NULL,
+        media_file_name = NULL,
         content_expires_at = NULL,
         updated_at = now()
     WHERE id IN (

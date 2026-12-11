@@ -19,6 +19,7 @@ import { demoPlugin } from './demo/plugin'
 import type { Env } from './env'
 import { AppError } from './lib/errors'
 import { authRoutes } from './modules/auth/routes'
+import { chatRoutes } from './modules/chats/routes'
 import { healthRoutes } from './modules/health/routes'
 import { integrationRoutes } from './modules/integrations/routes'
 import { apiKeyRoutes } from './modules/keys/routes'
@@ -311,6 +312,7 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
   await app.register(apiKeyRoutes)
   await app.register(sessionRoutes)
   await app.register(messageRoutes)
+  await app.register(chatRoutes)
   await app.register(webhookRoutes)
   await app.register(riskRoutes)
   await app.register(metricsRoutes)

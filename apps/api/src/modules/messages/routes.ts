@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { and, desc, eq, schema } from '@awah/db'
+import { and, desc, eq, gte, lte, schema, sql } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { requireAuth } from '../../auth/plugin'
 import { badRequest, notFound } from '../../lib/errors'
+import {
+  contentInputSchema,
+  messageTypeOf,
+  type StoredContent,
+  toStoredContent,
+} from '../../messaging/content'
 import { OutboxRepository } from '../../repos/outbox'
 import { SessionRepository } from '../../repos/sessions'
 
@@ -29,7 +35,7 @@ const outboxSchema = z.object({
  * `chatId` accepted in both forms: the protocol's full JID or just the number.
  * Whoever integrates rarely has the JID at hand.
  */
-function normalizeChatId(input: string): string {
+export function normalizeChatId(input: string): string {
   const trimmed = input.trim()
   if (trimmed.includes('@')) return trimmed
 
@@ -58,15 +64,23 @@ export async function messageRoutes(app: FastifyInstance) {
     '/v1/sessions/:id/messages',
     {
       preHandler: app.requirePermission('message:send'),
+      // Media in base64 does not fit the 1 MiB default; only this route grows.
+      bodyLimit: app.env.MEDIA_BODY_LIMIT_BYTES,
       schema: {
         tags: ['messages'],
-        summary: 'Queue a text send',
+        summary: 'Queue a send',
         description:
-          'Persists to the outbox and returns immediately. Delivery is handled by the scheduler, preserving per-conversation order.',
+          'Persists to the outbox and returns immediately. Delivery is handled by the scheduler, preserving per-conversation order. Send plain `text`, or `content` for media, location, contact, reply, reaction, edit and deletion.',
         params: z.object({ id: z.string().uuid() }),
         body: z.object({
           chatId: z.string().min(8).describe('Number with country code or full JID.'),
-          text: z.string().min(1).max(65536),
+          text: z
+            .string()
+            .min(1)
+            .max(65536)
+            .optional()
+            .describe('Shortcut for `content: { type: "text" }`.'),
+          content: contentInputSchema.optional(),
           clientMessageId: z
             .string()
             .min(8)
@@ -107,14 +121,22 @@ export async function messageRoutes(app: FastifyInstance) {
        */
       const bypassRisk = request.headers['x-awah-bypass-risk'] === 'true'
 
+      const { text, content: input } = request.body
+      if (Boolean(text) === Boolean(input)) {
+        throw badRequest('Give either text or content.')
+      }
+
+      const chatId = normalizeChatId(request.body.chatId)
+      const content: StoredContent = input
+        ? await toStoredContent(app.db, { orgId: auth.orgId, sessionId, chatId }, input)
+        : { kind: 'text', text: text as string }
+
       const { row, created } = await new OutboxRepository(app.db, auth.orgId).enqueue({
         sessionId,
-        chatId: normalizeChatId(request.body.chatId),
+        chatId,
         clientMessageId: request.body.clientMessageId ?? randomUUID(),
-        type: 'text',
-        payload: bypassRisk
-          ? { text: request.body.text, bypassRisk: true }
-          : { text: request.body.text },
+        type: messageTypeOf(content),
+        payload: bypassRisk ? { content, bypassRisk: true } : { content },
         maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
       })
 
@@ -204,6 +226,14 @@ export async function messageRoutes(app: FastifyInstance) {
         querystring: z.object({
           sessionId: z.string().uuid().optional(),
           chatId: z.string().optional(),
+          fromPhone: z
+            .string()
+            .regex(/^\d{6,20}$/)
+            .optional()
+            .describe('Sender number, digits only.'),
+          direction: z.enum(['inbound', 'outbound']).optional(),
+          since: z.coerce.date().optional(),
+          until: z.coerce.date().optional(),
           limit: z.coerce.number().int().min(1).max(500).default(50),
         }),
         response: {
@@ -219,6 +249,14 @@ export async function messageRoutes(app: FastifyInstance) {
                 status: z.string(),
                 body: z.string().nullable(),
                 fromJid: z.string().nullable(),
+                fromPhone: z.string().nullable(),
+                pushName: z.string().nullable(),
+                quotedMessageId: z.string().nullable(),
+                hasMedia: z.boolean(),
+                mediaMimeType: z.string().nullable(),
+                mediaFileName: z.string().nullable(),
+                fromHistory: z.boolean(),
+                announcedAt: z.date().nullable(),
                 occurredAt: z.date(),
               }),
             ),
@@ -236,6 +274,14 @@ export async function messageRoutes(app: FastifyInstance) {
       if (request.query.chatId) {
         conditions.push(eq(schema.messages.chatId, normalizeChatId(request.query.chatId)))
       }
+      if (request.query.fromPhone) {
+        conditions.push(eq(schema.messages.fromPhone, request.query.fromPhone))
+      }
+      if (request.query.direction) {
+        conditions.push(eq(schema.messages.direction, request.query.direction))
+      }
+      if (request.query.since) conditions.push(gte(schema.messages.occurredAt, request.query.since))
+      if (request.query.until) conditions.push(lte(schema.messages.occurredAt, request.query.until))
 
       const messages = await app.db
         .select({
@@ -248,6 +294,14 @@ export async function messageRoutes(app: FastifyInstance) {
           status: schema.messages.status,
           body: schema.messages.body,
           fromJid: schema.messages.fromJid,
+          fromPhone: schema.messages.fromPhone,
+          pushName: schema.messages.pushName,
+          quotedMessageId: schema.messages.quotedEngineMessageId,
+          hasMedia: sql<boolean>`${schema.messages.mediaRef} IS NOT NULL`,
+          mediaMimeType: schema.messages.mediaMimeType,
+          mediaFileName: schema.messages.mediaFileName,
+          fromHistory: schema.messages.fromHistory,
+          announcedAt: schema.messages.announcedAt,
           occurredAt: schema.messages.occurredAt,
         })
         .from(schema.messages)

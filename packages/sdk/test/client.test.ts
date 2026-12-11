@@ -226,3 +226,54 @@ describe('client construction', () => {
     expect(() => new Awah({ baseUrl: 'https://a', apiKey: '' })).toThrow(/apiKey/)
   })
 })
+
+describe('rich messages and media', () => {
+  it('send carries the content and an idempotency key', async () => {
+    const { impl, calls } = fakeFetch([{ status: 202, body: { outboxId: 'o1' } }])
+    await client(impl).messages.send('s1', {
+      chatId: '5511999998888',
+      content: { type: 'image', media: { url: 'https://cdn.example.com/a.png' }, caption: 'c' },
+    })
+
+    expect(calls[0]?.url).toBe('https://awah.example.com/v1/sessions/s1/messages')
+    const body = JSON.parse(String(calls[0]?.init.body))
+    expect(body.content.type).toBe('image')
+    expect(body.clientMessageId).toBeTruthy()
+  })
+
+  it('downloadMedia returns the bytes, type, file name and checksum', async () => {
+    const impl = vi.fn(
+      async () =>
+        new Response(new Uint8Array([1, 2, 3]), {
+          headers: {
+            'content-type': 'application/pdf',
+            'content-disposition': 'attachment; filename="recibo.pdf"',
+            'x-awah-media-sha256': 'c2hh',
+          },
+        }),
+    ) as unknown as typeof fetch
+
+    const file = await client(impl).messages.downloadMedia('s1', 'ABC/1')
+    expect([...file.data]).toEqual([1, 2, 3])
+    expect(file).toMatchObject({
+      contentType: 'application/pdf',
+      fileName: 'recibo.pdf',
+      sha256: 'c2hh',
+    })
+    const [url] = (impl as unknown as { mock: { calls: [string][] } }).mock.calls[0] ?? []
+    expect(String(url)).toContain('/messages/ABC%2F1/media')
+  })
+
+  it('history listing goes to /v1/messages with the filters given', async () => {
+    const { impl, calls } = fakeFetch([{ status: 200, body: { messages: [] } }])
+    await client(impl).messages.list({ sessionId: 's1', fromPhone: '5511999998888' })
+    expect(calls[0]?.url).toContain('/v1/messages?')
+    expect(calls[0]?.url).toContain('fromPhone=5511999998888')
+  })
+
+  it('contacts.check joins the numbers', async () => {
+    const { impl, calls } = fakeFetch([{ status: 200, body: { results: [] } }])
+    await client(impl).contacts.check('s1', ['5511999998888', '5511977776666'])
+    expect(decodeURIComponent(calls[0]?.url ?? '')).toContain('phones=5511999998888,5511977776666')
+  })
+})

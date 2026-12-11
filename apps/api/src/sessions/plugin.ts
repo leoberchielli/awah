@@ -42,6 +42,7 @@ export const sessionsPlugin = fp(
       nodeId: app.env.NODE_ID,
       encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
       engineLogLevel: app.env.ENGINE_LOG_LEVEL,
+      historyDays: app.env.HISTORY_SYNC_DAYS,
       maxReconnectAttempts: app.env.MAX_RECONNECT_ATTEMPTS,
       lease,
       qrCache,

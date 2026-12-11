@@ -46,6 +46,9 @@ export interface EngineCapabilities {
   reactions: boolean
   editMessage: boolean
   freeformMessaging: boolean
+  mediaSend: boolean
+  mediaReceive: boolean
+  history: boolean
 }
 
 export interface EngineInfo {
@@ -185,4 +188,90 @@ export interface WebhookEvent<T = Record<string, unknown>> {
     | 'message.failed'
     | 'session.status'
   data: T
+}
+
+/** Media to send: a URL the gateway downloads, or the file in base64. */
+export interface MediaInput {
+  url?: string
+  base64?: string
+  mimeType?: string
+  fileName?: string
+}
+
+/** Everything a send can carry. `replyTo` is the `messageId` of a received message. */
+export type MessageContent =
+  | { type: 'text'; text: string; replyTo?: string; linkPreview?: boolean }
+  | { type: 'image' | 'video' | 'document'; media: MediaInput; caption?: string; replyTo?: string }
+  | { type: 'audio'; media: MediaInput; voice?: boolean; replyTo?: string }
+  | { type: 'sticker'; media: MediaInput; replyTo?: string }
+  | {
+      type: 'location'
+      latitude: number
+      longitude: number
+      name?: string
+      address?: string
+      replyTo?: string
+    }
+  | { type: 'contact'; displayName: string; vcard: string; replyTo?: string }
+  | { type: 'reaction'; messageId: string; emoji: string }
+  | { type: 'edit'; messageId: string; text: string }
+  | { type: 'delete'; messageId: string }
+
+/** `data` of the `message.received` webhook. */
+export interface MessageReceived {
+  sessionId: string
+  messageId: string
+  chatId: string
+  /** The chat in the other addressing form (phone ↔ LID), when known. */
+  chatIdAlt: string | null
+  from: string | null
+  fromAlt: string | null
+  /** The sender's number, digits only, resolved from a LID when needed. */
+  fromPhone: string | null
+  pushName: string | null
+  type: string
+  body: string | null
+  quotedMessageId: string | null
+  hasMedia: boolean
+  /** Download with `messages.downloadMedia(sessionId, messageId)`. */
+  media: {
+    mimeType: string | null
+    fileName: string | null
+    size: number | null
+    sha256: string | null
+    path: string
+  } | null
+  /** Came from history sync (only reaches you through redelivery). */
+  history: boolean
+  redelivered: boolean
+  timestamp: string
+}
+
+export interface NumberCheck {
+  phone: string
+  exists: boolean
+  jid: string | null
+  lid: string | null
+}
+
+export interface GroupSummary {
+  id: string
+  subject: string
+  size: number
+  owner: string | null
+  announce: boolean
+}
+
+export interface RedeliveryResult {
+  count: number
+  dryRun: boolean
+  messages: Array<{
+    messageId: string
+    chatId: string
+    fromPhone: string | null
+    type: string
+    hasMedia: boolean
+    history: boolean
+    timestamp: string
+  }>
 }
