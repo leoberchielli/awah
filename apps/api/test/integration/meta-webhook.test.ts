@@ -222,6 +222,18 @@ describe.skipIf(!hasInfra)('Cloud API webhook', () => {
       expect(await announcements(messageId)).toHaveLength(1)
     })
 
+    /** Copies arriving at the same moment used to both pass the "not yet" check. */
+    it('announces concurrent copies of one event once', async () => {
+      const messageId = `wamid.${randomUUID()}`
+      const body = inbound(messageId, '109876543210987')
+      const signature = sign(JSON.stringify(body))
+      await Promise.all([send(body, signature), send(body, signature), send(body, signature)])
+      await wait(async () => ((await announcements(messageId)).length > 0 ? true : null))
+      await new Promise((resolve) => setTimeout(resolve, 400))
+
+      expect(await announcements(messageId)).toHaveLength(1)
+    })
+
     /**
      * The app secret signs for every number of the Meta App; an event for
      * another number must not land in this session.

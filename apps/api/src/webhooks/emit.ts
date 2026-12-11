@@ -1,4 +1,4 @@
-import { and, type Database, eq, type SQL, schema, sql } from '@awah/db'
+import { and, type Database, type DbExecutor, eq, type SQL, schema, sql } from '@awah/db'
 
 /** Events AWAH publishes. Subscribing to `*` gets all of them. */
 export const WEBHOOK_EVENTS = [
@@ -25,7 +25,7 @@ export interface EmitInput {
  * seconds and can fail, and none of that may delay or bring down the path the
  * event came from — receiving a message, completing a send.
  */
-export async function emitWebhook(db: Database, input: EmitInput): Promise<number> {
+export async function emitWebhook(db: DbExecutor, input: EmitInput): Promise<number> {
   const hooks = await db
     .select({
       id: schema.webhooks.id,

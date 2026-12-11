@@ -9,7 +9,7 @@ import { bodyOf, mediaFetchPolicy, readStoredContent } from '../messaging/conten
 import { OutboxDispatcher } from '../messaging/dispatcher'
 import { inboundColumns, messageReceivedPayload } from '../messaging/inbound'
 import {
-  markAnnounced,
+  announceOnce,
   purgeExpiredContent,
   recordMessage,
   recordStatus,
@@ -112,13 +112,40 @@ export const workersPlugin = fp(
          */
         if (event.history || recorded.announcedAt) return
 
+        /*
+         * The claim and the webhook go together: two copies of one event
+         * arriving at once both passed the check above, and only the one that
+         * wins the claim goes on.
+         */
+        const announced = await announceOnce(app.db, recorded.id, async (tx) => {
+          const [row] = await tx
+            .select(inboundColumns)
+            .from(schema.messages)
+            .where(eq(schema.messages.id, recorded.id))
+            .limit(1)
+          if (!row) return
+          await emitWebhook(tx, {
+            orgId: context.orgId,
+            sessionId: context.sessionId,
+            event: 'message.received',
+            data: {
+              ...messageReceivedPayload(row),
+              /*
+               * Delivered from WhatsApp's offline queue on reconnect: a late
+               * delivery, not history, so it is announced — flagged, so
+               * whoever integrates can tell it is not happening right now.
+               */
+              ...(event.offline ? { offline: true } : {}),
+            },
+          })
+        })
+        if (!announced) return
+
         app.metrics.messagesReceived.inc({ session: context.sessionId })
 
         /**
-         * External tools come after persistence and before the webhook.
-         *
-         * After persistence because the message has to be saved even if Chatwoot
-         * is down; the dispatcher swallows its own failures precisely so that one
+         * External tools after the claim, so a duplicate copy does not reach
+         * them twice either. The dispatcher swallows its own failures, so one
          * of them cannot bring down the rest of the handling.
          */
         await app.integrations.onReceive({
@@ -130,29 +157,6 @@ export const workersPlugin = fp(
           fromJid: event.fromJid,
           occurredAt: event.occurredAt,
         })
-
-        const [row] = await app.db
-          .select(inboundColumns)
-          .from(schema.messages)
-          .where(eq(schema.messages.id, recorded.id))
-          .limit(1)
-        if (!row) return
-
-        await emitWebhook(app.db, {
-          orgId: context.orgId,
-          sessionId: context.sessionId,
-          event: 'message.received',
-          data: {
-            ...messageReceivedPayload(row),
-            /*
-             * Delivered from WhatsApp's offline queue on reconnect: a late
-             * delivery, not history, so it is announced — flagged, so whoever
-             * integrates can tell it is not happening right now.
-             */
-            ...(event.offline ? { offline: true } : {}),
-          },
-        })
-        await markAnnounced(app.db, recorded.id)
         return
       }
 

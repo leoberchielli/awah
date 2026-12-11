@@ -197,6 +197,14 @@ describe.skipIf(!hasInfra)('identity of a stored message', () => {
     expect(await recordStatus(app.db, { ...base, chatId: VICTIM })).toBe(true)
   })
 
+  it('two copies of one event at the same moment are announced once', async () => {
+    await Promise.all([
+      deliver({ engineMessageId: 'TWIN1' }),
+      deliver({ engineMessageId: 'TWIN1' }),
+    ])
+    expect((await announced()).filter((p) => p.messageId === 'TWIN1')).toHaveLength(1)
+  })
+
   it('what arrived through the offline queue is announced, flagged as offline', async () => {
     await deliver({ engineMessageId: 'OFF1', offline: true })
     const payload = (await announced()).find((p) => p.messageId === 'OFF1')

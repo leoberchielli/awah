@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { and, eq, isNotNull, isNull, schema } from '@awah/db'
+import { and, type DbExecutor, eq, isNotNull, isNull, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
@@ -14,7 +14,7 @@ import type { GroupSummary, MessageKeyRef, NumberCheck } from '../../engines/typ
 import { decrypt, encrypt } from '../../lib/crypto'
 import { AppError, badRequest, conflict, notFound } from '../../lib/errors'
 import { findForRedelivery, messageReceivedPayload } from '../../messaging/inbound'
-import { markAnnounced } from '../../messaging/persistence'
+import { announceOnce, markAnnounced } from '../../messaging/persistence'
 import { emitWebhook } from '../../webhooks/emit'
 import { normalizeChatId } from '../messages/routes'
 
@@ -268,13 +268,20 @@ export async function chatRoutes(app: FastifyInstance) {
 
       if (!body.dryRun) {
         for (const row of rows) {
-          await emitWebhook(app.db, {
-            orgId: auth.orgId,
-            sessionId: session.id,
-            event: 'message.received',
-            data: messageReceivedPayload(row, { redelivered: true }),
-          })
-          await markAnnounced(app.db, row.id)
+          const emit = (db: DbExecutor) =>
+            emitWebhook(db, {
+              orgId: auth.orgId,
+              sessionId: session.id,
+              event: 'message.received',
+              data: messageReceivedPayload(row, { redelivered: true }),
+            })
+          if (body.onlyUnannounced) {
+            // A live arrival may have announced it meanwhile: claim, do not assume.
+            await announceOnce(app.db, row.id, emit)
+          } else {
+            await emit(app.db)
+            await markAnnounced(app.db, row.id)
+          }
         }
       }
 

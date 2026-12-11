@@ -7,7 +7,7 @@ import { mapStatus } from '../../engines/baileys/mapping'
 import { loadCloudApiCredentials } from '../../engines/cloud-api/credentials'
 import { safeEqual } from '../../lib/crypto'
 import { forbidden, notFound } from '../../lib/errors'
-import { markAnnounced, recordMessage, recordStatus } from '../../messaging/persistence'
+import { announceOnce, recordMessage, recordStatus } from '../../messaging/persistence'
 import { emitWebhook } from '../../webhooks/emit'
 
 /**
@@ -232,26 +232,27 @@ async function processEvent(
           occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date(),
         })
 
-        // Announced once, like the Baileys path: Meta redelivers and replays.
+        // Announced once, like the Baileys path: Meta redelivers and replays,
+        // and copies can arrive at the same moment.
         if (!recorded || recorded.announcedAt) continue
 
-        app.metrics.messagesReceived.inc({ session: sessionId })
-
-        await emitWebhook(app.db, {
-          orgId,
-          sessionId,
-          event: 'message.received',
-          data: {
+        const announced = await announceOnce(app.db, recorded.id, (tx) =>
+          emitWebhook(tx, {
+            orgId,
             sessionId,
-            messageId: message.id,
-            chatId: message.from,
-            from: message.from,
-            type: translateType(message.type),
-            body: content,
-            timestamp: new Date().toISOString(),
-          },
-        })
-        await markAnnounced(app.db, recorded.id)
+            event: 'message.received',
+            data: {
+              sessionId,
+              messageId: message.id,
+              chatId: message.from,
+              from: message.from,
+              type: translateType(message.type),
+              body: content,
+              timestamp: new Date().toISOString(),
+            },
+          }),
+        )
+        if (announced) app.metrics.messagesReceived.inc({ session: sessionId })
       }
 
       for (const status of value.statuses ?? []) {

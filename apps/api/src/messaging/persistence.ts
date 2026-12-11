@@ -1,7 +1,9 @@
 import {
   and,
   type Database,
+  type DbExecutor,
   eq,
+  isNull,
   type MessageStatus,
   type MessageType,
   or,
@@ -163,6 +165,33 @@ export async function recordMessage(
     })
 
   return row ?? null
+}
+
+/**
+ * Queues `message.received` for a message at most once, whoever else is trying.
+ *
+ * Checking `announcedAt` and writing it afterwards let two concurrent copies
+ * of the same event (a Meta replay, a reconnect redelivery, a redeliver call
+ * overlapping a live arrival) both see "not yet" and both announce. Here the
+ * claim is a conditional UPDATE, and the webhook is queued in the same
+ * transaction: only the copy that wins the claim emits, and if queueing fails
+ * the claim rolls back with it.
+ */
+export async function announceOnce(
+  db: Database,
+  messageId: string,
+  emit: (tx: DbExecutor) => Promise<unknown>,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const claimed = await tx
+      .update(schema.messages)
+      .set({ announcedAt: new Date() })
+      .where(and(eq(schema.messages.id, messageId), isNull(schema.messages.announcedAt)))
+      .returning({ id: schema.messages.id })
+    if (claimed.length === 0) return false
+    await emit(tx)
+    return true
+  })
 }
 
 /** Marks that `message.received` was queued, so redelivery can tell what never went out. */
