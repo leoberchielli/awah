@@ -19,5 +19,15 @@ export function safeReturnPath(raw: string | null, origin: string, fallback: str
   }
   // Only relative paths are meant to arrive here; a full URL is not one.
   if (!raw.startsWith('/') || target.origin !== new URL(origin).origin) return fallback
-  return `${target.pathname}${target.search}${target.hash}`
+
+  /*
+   * The path after dot-segment removal can itself be protocol-relative:
+   * `/.//evil.example`, `/..//evil.example` and `/%2e//evil.example` all come
+   * out as `//evil.example`, which the browser reads as another host. So the
+   * result is judged again, as the string that will be navigated to.
+   */
+  const path = `${target.pathname}${target.search}${target.hash}`
+  if (path.startsWith('//') || path.startsWith('/\\')) return fallback
+  if (new URL(path, origin).origin !== new URL(origin).origin) return fallback
+  return path
 }

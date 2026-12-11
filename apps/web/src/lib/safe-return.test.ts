@@ -19,6 +19,12 @@ describe('?return= after signing in', () => {
     'https://evil.example/',
     'javascript:alert(1)',
     'evil.example',
+    // Dot segments that collapse into a protocol-relative path.
+    '/.//evil.example',
+    '/..//evil.example',
+    '/%2e//evil.example',
+    '/%2E%2E//evil.example',
+    '/a/..//evil.example',
   ])('sends %j to the default instead of off the site', (raw) => {
     expect(go(raw)).toBe('/operations')
   })
