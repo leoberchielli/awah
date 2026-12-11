@@ -1,4 +1,4 @@
-import { and, type Database, eq, type MessageType, schema } from '@awah/db'
+import { and, type Database, eq, type MessageType, schema, sql } from '@awah/db'
 import { z } from 'zod'
 import type { MessageKeyRef, OutboundContent, OutboundMedia, QuotedRef } from '../engines/types'
 import { badRequest, notFound } from '../lib/errors'
@@ -181,6 +181,8 @@ async function resolveRef(
         eq(schema.messages.engineMessageId, engineMessageId),
       ),
     )
+    // The id is not unique on its own: prefer the copy in this chat.
+    .orderBy(sql`${schema.messages.chatId} = ${scope.chatId} DESC`)
     .limit(1)
 
   if (!row) throw notFound(`Message ${engineMessageId} not found in this session.`)

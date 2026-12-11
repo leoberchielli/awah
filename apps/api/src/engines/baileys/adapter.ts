@@ -122,14 +122,16 @@ export class BaileysAdapter implements EngineAdapter {
     })
 
     /**
-     * `notify` is messages arriving right now. The other types (`append`,
-     * `prepend`) are history, which a gateway must not treat as a new message —
-     * otherwise every reconnect would fire webhooks for old conversations. They
-     * are still kept, flagged as history, so they can be redelivered on demand.
+     * Everything here is a live delivery. `notify` arrived right now; `append`
+     * is what WhatsApp held in the offline queue while the device was away
+     * (Baileys: `node.attrs.offline ? 'append' : 'notify'`), plus the echo of
+     * our own sends. Treating `append` as history, as this once did, meant
+     * every message received during a reconnect was stored and never
+     * announced. History is only what `messaging-history.set` brings.
      */
     this.socket.ev.on('messages.upsert', ({ messages, type }) => {
-      const history = type !== 'notify'
-      for (const message of messages) this.emitMessage(message, history)
+      const offline = type !== 'notify'
+      for (const message of messages) this.emitMessage(message, false, offline)
     })
 
     /**
@@ -157,7 +159,7 @@ export class BaileysAdapter implements EngineAdapter {
     })
   }
 
-  private emitMessage(message: WAMessage, history: boolean): void {
+  private emitMessage(message: WAMessage, history: boolean, offline = false): void {
     const key = message.key
     const chatId = key?.remoteJid
     const engineMessageId = key?.id
@@ -191,6 +193,7 @@ export class BaileysAdapter implements EngineAdapter {
       media: extractMedia(key, message.message),
       fromMe: Boolean(key.fromMe),
       history,
+      ...(offline ? { offline: true } : {}),
       occurredAt,
     }
 

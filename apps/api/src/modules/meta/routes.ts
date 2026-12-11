@@ -238,6 +238,7 @@ async function processEvent(
         const advanced = await recordStatus(app.db, {
           orgId,
           sessionId,
+          chatId: null,
           engineMessageId: status.id,
           status: mapped,
           occurredAt: status.timestamp ? new Date(Number(status.timestamp) * 1000) : new Date(),

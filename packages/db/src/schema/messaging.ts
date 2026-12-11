@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import {
   bigserial,
   boolean,
@@ -8,6 +9,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core'
 import { messageDirection, messageStatus, messageType, outboxStatus } from './enums'
@@ -137,7 +139,22 @@ export const messages = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    unique('messages_engine_id_key').on(t.orgId, t.sessionId, t.engineMessageId),
+    /*
+     * Identity of a message. The stanza id is chosen by the sending client, so
+     * on its own it identifies nothing: WhatsApp's key is chat + sender + id.
+     * Inbound rows are keyed on all three, so a contact who reuses someone
+     * else's id gets a row of their own instead of merging into the victim's.
+     * Outbound ids are minted by this number's devices, and the same send
+     * comes back as an echo addressed either way (phone or LID), so they stay
+     * keyed on the id alone.
+     */
+    uniqueIndex('messages_inbound_identity_key')
+      .on(t.orgId, t.sessionId, t.chatId, t.fromJid, t.engineMessageId)
+      .where(sql`${t.direction} = 'inbound'`),
+    uniqueIndex('messages_outbound_identity_key')
+      .on(t.orgId, t.sessionId, t.engineMessageId)
+      .where(sql`${t.direction} = 'outbound'`),
+    index('messages_engine_id_idx').on(t.sessionId, t.engineMessageId),
     index('messages_chat_idx').on(t.orgId, t.chatId, t.occurredAt),
     index('messages_session_time_idx').on(t.sessionId, t.occurredAt),
     // Redelivery and lookup by sender number.

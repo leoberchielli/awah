@@ -233,7 +233,13 @@ export interface MessageReceived {
   body: string | null
   quotedMessageId: string | null
   hasMedia: boolean
-  /** Download with `messages.downloadMedia(sessionId, messageId)`. */
+  /**
+   * Download with `messages.downloadMedia(sessionId, id)`, where `id` is the
+   * last-but-one segment of `path` (the stored message). The WhatsApp
+   * `messageId` also works while no other contact used the same one; the id is
+   * chosen by the sender, so prefer the path. `sha256` and `fileName` are
+   * declared by the sender, not computed here.
+   */
   media: {
     mimeType: string | null
     fileName: string | null
@@ -243,6 +249,8 @@ export interface MessageReceived {
   } | null
   /** Came from history sync (only reaches you through redelivery). */
   history: boolean
+  /** Held by WhatsApp while the number was offline and delivered on reconnect. */
+  offline?: true
   redelivered: boolean
   timestamp: string
 }

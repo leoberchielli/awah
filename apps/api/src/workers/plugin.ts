@@ -135,7 +135,15 @@ export const workersPlugin = fp(
           orgId: context.orgId,
           sessionId: context.sessionId,
           event: 'message.received',
-          data: messageReceivedPayload(row),
+          data: {
+            ...messageReceivedPayload(row),
+            /*
+             * Delivered from WhatsApp's offline queue on reconnect: a late
+             * delivery, not history, so it is announced — flagged, so whoever
+             * integrates can tell it is not happening right now.
+             */
+            ...(event.offline ? { offline: true } : {}),
+          },
         })
         await markAnnounced(app.db, recorded.id)
         return
@@ -144,6 +152,7 @@ export const workersPlugin = fp(
       const advanced = await recordStatus(app.db, {
         orgId: context.orgId,
         sessionId: context.sessionId,
+        chatId: event.chatId,
         engineMessageId: event.engineMessageId,
         status: event.status,
         occurredAt: event.occurredAt,

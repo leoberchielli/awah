@@ -1,4 +1,13 @@
-import { and, type Database, eq, type MessageStatus, type MessageType, schema, sql } from '@awah/db'
+import {
+  and,
+  type Database,
+  eq,
+  type MessageStatus,
+  type MessageType,
+  or,
+  schema,
+  sql,
+} from '@awah/db'
 import { isStatusAdvance } from '../engines/baileys/mapping'
 import type { InboundMedia } from '../engines/types'
 import { encrypt } from '../lib/crypto'
@@ -38,9 +47,13 @@ export interface RecordedMessage {
 /**
  * Writes the materialized message, respecting the organization's retention.
  *
- * The upsert on `(org_id, session_id, engine_message_id)` is there because the
- * same event arrives more than once in practice: a reconnect redelivers, and a
- * message we sent also comes back through the number's own `messages.upsert`.
+ * The upsert is there because the same event arrives more than once in
+ * practice: a reconnect redelivers, and a message we sent also comes back
+ * through the number's own `messages.upsert`. What counts as "the same" is the
+ * whole key, not the id: an inbound message is chat + sender + id, because the
+ * id is chosen by whoever sent it. Keyed on the id alone, a contact who knew
+ * the id of someone else's pending message could merge their own media into
+ * that row and have it announced under the other person's `fromPhone`.
  */
 export async function recordMessage(
   db: Database,
@@ -62,6 +75,10 @@ export async function recordMessage(
       ? encrypt(media.descriptor, input.encryptionKey)
       : null
 
+  const inbound = input.direction === 'inbound'
+  // The sender of a direct message is the chat itself; ours carry no sender.
+  const fromJid = inbound ? (input.fromJid ?? input.chatId) : null
+
   const [row] = await db
     .insert(schema.messages)
     .values({
@@ -72,7 +89,7 @@ export async function recordMessage(
       direction: input.direction,
       type: input.type,
       status: input.status,
-      fromJid: input.fromJid ?? null,
+      fromJid,
       toJid: input.toJid ?? null,
       chatIdAlt: input.chatIdAlt ?? null,
       fromJidAlt: input.fromJidAlt ?? null,
@@ -91,7 +108,17 @@ export async function recordMessage(
       occurredAt: input.occurredAt,
     })
     .onConflictDoUpdate({
-      target: [schema.messages.orgId, schema.messages.sessionId, schema.messages.engineMessageId],
+      target: inbound
+        ? [
+            schema.messages.orgId,
+            schema.messages.sessionId,
+            schema.messages.chatId,
+            schema.messages.fromJid,
+            schema.messages.engineMessageId,
+          ]
+        : [schema.messages.orgId, schema.messages.sessionId, schema.messages.engineMessageId],
+      // A literal, not a parameter: Postgres matches the partial index by it.
+      targetWhere: inbound ? sql`direction = 'inbound'` : sql`direction = 'outbound'`,
       /*
        * The same message arrives again on reconnects and through history sync.
        * What the first copy lacked is filled in, nothing it had is overwritten:
@@ -139,6 +166,12 @@ export async function recordStatus(
   input: {
     orgId: string
     sessionId: string
+    /**
+     * The chat the receipt came from. Required for engines whose ids are
+     * chosen by the sending client (Baileys); the Cloud API's `wamid` is minted
+     * by Meta and arrives signed, and its status carries only a bare number.
+     */
+    chatId: string | null
     engineMessageId: string
     status: MessageStatus
     occurredAt: Date
@@ -152,6 +185,17 @@ export async function recordStatus(
         eq(schema.messages.orgId, input.orgId),
         eq(schema.messages.sessionId, input.sessionId),
         eq(schema.messages.engineMessageId, input.engineMessageId),
+        /*
+         * The chat too: an id alone is something any contact can repeat, and a
+         * receipt from one chat must not move the trail of a message in
+         * another. Either addressing form of the chat counts.
+         */
+        input.chatId === null
+          ? undefined
+          : or(
+              eq(schema.messages.chatId, input.chatId),
+              eq(schema.messages.chatIdAlt, input.chatId),
+            ),
       ),
     )
     .limit(1)

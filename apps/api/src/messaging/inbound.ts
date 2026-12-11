@@ -1,8 +1,14 @@
 import { and, asc, type Database, eq, gte, isNull, lte, type SQL, schema } from '@awah/db'
 
-/** Path where the media of an inbound message is downloaded. */
-export function mediaPath(sessionId: string, engineMessageId: string): string {
-  return `/v1/sessions/${sessionId}/messages/${encodeURIComponent(engineMessageId)}/media`
+/**
+ * Path where the media of an inbound message is downloaded.
+ *
+ * It names the stored row, not the WhatsApp id: the id is chosen by the
+ * sender, so two contacts can produce the same one, and a path built from it
+ * could hand one person's file out as another's.
+ */
+export function mediaPath(sessionId: string, rowId: string): string {
+  return `/v1/sessions/${sessionId}/messages/${rowId}/media`
 }
 
 /** The columns `message.received` is built from. */
@@ -82,7 +88,7 @@ export function messageReceivedPayload(
           fileName: row.mediaFileName,
           size: row.mediaSize,
           sha256: row.mediaSha256,
-          path: mediaPath(row.sessionId, row.engineMessageId),
+          path: mediaPath(row.sessionId, row.id),
         }
       : null,
     history: row.fromHistory,

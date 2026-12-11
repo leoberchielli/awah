@@ -64,6 +64,13 @@
       "when": 1797007628240,
       "tag": "0008_inbound_media_lid_history",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797011724425,
+      "tag": "0009_message_identity",
+      "breakpoints": true
     }
   ]
 }

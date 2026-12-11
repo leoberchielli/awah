@@ -6,7 +6,7 @@ import { type AuthContext, requireAuth } from '../../auth/plugin'
 import { downloadBaileysMedia, isExpiredMediaError } from '../../engines/baileys/media'
 import type { GroupSummary, MessageKeyRef, NumberCheck } from '../../engines/types'
 import { decrypt, encrypt } from '../../lib/crypto'
-import { badRequest, notFound } from '../../lib/errors'
+import { badRequest, conflict, notFound } from '../../lib/errors'
 import { findForRedelivery, messageReceivedPayload } from '../../messaging/inbound'
 import { markAnnounced } from '../../messaging/persistence'
 import { SessionRepository } from '../../repos/sessions'
@@ -26,6 +26,8 @@ export function safeFileName(name: string | null, fallback: string): string {
   const cleaned = base.replace(/[\u0000-\u001f\u007f"]/g, '').trim()
   return cleaned.slice(0, 200) || fallback
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -72,7 +74,14 @@ export async function chatRoutes(app: FastifyInstance) {
         throw badRequest(`Media download is not available for the ${session.engine} engine.`)
       }
 
-      const [row] = await app.db
+      /*
+       * `media.path` in the webhook names the stored row. A WhatsApp id still
+       * works, but it is chosen by the sender and two contacts can share one:
+       * when it matches more than one message, refusing is the only answer
+       * that cannot hand out the wrong person's file.
+       */
+      const { messageId } = request.params
+      const rows = await app.db
         .select({
           id: schema.messages.id,
           mediaRef: schema.messages.mediaRef,
@@ -85,10 +94,19 @@ export async function chatRoutes(app: FastifyInstance) {
           and(
             eq(schema.messages.orgId, auth.orgId),
             eq(schema.messages.sessionId, session.id),
-            eq(schema.messages.engineMessageId, request.params.messageId),
+            eq(schema.messages.direction, 'inbound'),
+            UUID.test(messageId)
+              ? eq(schema.messages.id, messageId)
+              : eq(schema.messages.engineMessageId, messageId),
           ),
         )
-        .limit(1)
+        .limit(2)
+      if (rows.length > 1) {
+        throw conflict(
+          'More than one received message has this id. Use the media.path from the webhook.',
+        )
+      }
+      const [row] = rows
 
       if (!row?.mediaRef) {
         throw notFound('No downloadable media for this message (none, or erased by retention).')

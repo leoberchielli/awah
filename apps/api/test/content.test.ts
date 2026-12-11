@@ -141,7 +141,8 @@ describe('message.received payload', () => {
       hasMedia: true,
       history: true,
       redelivered: true,
-      media: { path: '/v1/sessions/sess/messages/ABC%2F1/media', mimeType: 'image/jpeg' },
+      // The stored row, not the sender-chosen WhatsApp id.
+      media: { path: '/v1/sessions/sess/messages/row/media', mimeType: 'image/jpeg' },
     })
     expect(JSON.stringify(payload)).not.toContain('sealed')
   })

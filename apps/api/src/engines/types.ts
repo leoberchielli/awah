@@ -63,6 +63,11 @@ export interface InboundMessage {
   media: InboundMedia | null
   fromMe: boolean
   history: boolean
+  /**
+   * Delivered from WhatsApp's offline queue when the device reconnected: it
+   * arrived late, it is not history, and it is announced like any other.
+   */
+  offline?: boolean
   occurredAt: Date
 }
 
