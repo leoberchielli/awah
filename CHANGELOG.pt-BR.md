@@ -266,6 +266,12 @@ réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
   `.env` e produção por padrão.
 - CI: actions fixadas por SHA, token só de leitura, cooldown no Dependabot,
   Semgrep limpo.
+- Destinos hostis: status inválido, upgrade ou silêncio viram erro comum; o
+  corpo é lido por um leitor único com teto, em blocos de 64 KiB; resposta
+  abandonada devolve o socket.
+- O despachante de webhooks divide as vagas entre organizações (no máximo
+  metade do lote em voo por organização) e não espera mais o lote inteiro;
+  `WEBHOOK_MAX_PER_ORG` (padrão 25) limita as assinaturas por organização.
 
 ### Corrigido
 

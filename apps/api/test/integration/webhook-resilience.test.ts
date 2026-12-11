@@ -32,16 +32,16 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
     await app?.close()
   })
 
-  async function queue(url: string, count = 1) {
+  async function queue(url: string, count = 1, orgId = org.orgId) {
     const [hook] = await app.db
       .insert(schema.webhooks)
-      .values({ orgId: org.orgId, url, secret: 's'.repeat(32), events: ['*'] })
+      .values({ orgId, url, secret: 's'.repeat(32), events: ['*'] })
       .returning({ id: schema.webhooks.id })
     const rows = await app.db
       .insert(schema.webhookDeliveries)
       .values(
         Array.from({ length: count }, () => ({
-          orgId: org.orgId,
+          orgId,
           webhookId: hook?.id as string,
           eventType: 'session.status',
           payload: {},
@@ -59,14 +59,14 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
     return rows.map((r) => r.status)
   }
 
-  function dispatcher(allowlist: string) {
+  function dispatcher(allowlist: string, requestTimeoutMs = 800) {
     return new WebhookDispatcher({
       db: app.db,
       encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
       logger: quiet,
       intervalMs: 20,
       batchSize: 50,
-      requestTimeoutMs: 800,
+      requestTimeoutMs,
       maxAttempts: 3,
       targets: { allowlist: parseAllowlist(allowlist) },
       resolve: async () => ['127.0.0.1'],
@@ -155,4 +155,88 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
     expect((await statuses(ids)).every((s) => s === 'delivered')).toBe(true)
     expect(open).toBe(0)
   }, 20_000)
+
+  /**
+   * One tenant with many receivers that hang until the timeout used to hold
+   * every cycle, and the oldest-first claim gave it every slot: another
+   * tenant's delivery waited out the whole timeout behind it.
+   */
+  it("a tenant's hanging receivers do not delay another tenant past a cycle", async () => {
+    const hanging: Server = createTcpServer((socket) => {
+      socket.on('error', () => {})
+    })
+    await new Promise<void>((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+    const hangingPort = (hanging.address() as AddressInfo).port
+    const honest = createHttpServer((_request, response) => response.end('ok'))
+    await new Promise<void>((resolve) => honest.listen(0, '127.0.0.1', resolve))
+    const honestPort = (honest.address() as AddressInfo).port
+
+    const victim = await seedOrg(app.db)
+    try {
+      // Thirty slow deliveries queued first, more than a whole batch.
+      for (let i = 0; i < 6; i++) await queue(`http://slow.test:${hangingPort}/h${i}`, 5)
+      const d = dispatcher(`slow.test:${hangingPort},fast.test:${honestPort}`, 4000)
+      d.start()
+      await sleep(150)
+      // The victim's delivery arrives while the slow ones are in flight.
+      const started = Date.now()
+      const mine = await queue(`http://fast.test:${honestPort}/victim`, 1, victim.orgId)
+      let waited = 0
+      for (let i = 0; i < 200; i++) {
+        if ((await statuses(mine)).every((s) => s === 'delivered')) {
+          waited = Date.now() - started
+          break
+        }
+        await sleep(20)
+      }
+      hanging.close()
+      await d.stop()
+      honest.closeAllConnections()
+      honest.close()
+
+      expect(await statuses(mine)).toEqual(['delivered'])
+      // A cycle is 20 ms here; the slow receivers hold their attempts for 4 s.
+      expect(waited).toBeLessThan(1000)
+    } finally {
+      await victim.cleanup()
+    }
+  }, 30_000)
+})
+
+/** Each subscription is a delivery per event: one tenant cannot ask for an unbounded share. */
+describe.skipIf(!hasInfra)('webhooks per organization', () => {
+  let app: FastifyInstance
+  let org: SeededOrg
+
+  beforeAll(async () => {
+    app = await buildApp(
+      loadEnv({
+        ...process.env,
+        WEBHOOK_MAX_PER_ORG: '2',
+        PRIVATE_TARGET_ALLOWLIST: 'hooks.test:8080',
+      }),
+    )
+    await app.ready()
+    org = await seedOrg(app.db)
+  })
+
+  afterAll(async () => {
+    await org?.cleanup()
+    await app?.close()
+  })
+
+  const create = (path: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/v1/webhooks',
+      headers: { authorization: `Bearer ${org.token}` },
+      payload: { url: `http://hooks.test:8080/${path}`, events: ['*'] },
+    })
+
+  it('refuses one past the limit, even when two arrive at once', async () => {
+    expect((await create('a')).statusCode).toBe(201)
+    const both = await Promise.all([create('b'), create('c')])
+    expect(both.map((r) => r.statusCode).sort()).toEqual([201, 409])
+    expect((await create('d')).statusCode).toBe(409)
+  })
 })

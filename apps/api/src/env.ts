@@ -201,6 +201,11 @@ const envSchema = z.object({
    * table default.
    */
   WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(50).default(8),
+  /**
+   * Subscriptions one organization may have. Each one is a delivery per
+   * event, so this bounds how much of the dispatcher a single tenant can ask for.
+   */
+  WEBHOOK_MAX_PER_ORG: z.coerce.number().int().positive().max(1000).default(25),
 
   /** Concurrent sends per node. Human jitter holds each one for seconds. */
   OUTBOX_MAX_CONCURRENT: z.coerce.number().int().positive().max(1000).default(50),

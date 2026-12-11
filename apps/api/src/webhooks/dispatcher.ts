@@ -45,12 +45,19 @@ export interface WebhookDispatcherDeps {
   allowTargets?: readonly string[]
   /** Injected in tests. Defaults to the system resolver. */
   resolve?: (hostname: string) => Promise<string[]>
+  /**
+   * Most deliveries one organization may have in flight at once, on this node.
+   * Defaults to half the batch: a tenant whose receivers hang holds at most
+   * that, and the rest stays free for everyone else.
+   */
+  perOrgInFlight?: number
   /** Outcome and duration of each attempt, for metrics. */
   observeDelivery?: (outcome: 'delivered' | 'retrying' | 'dead', seconds: number) => void
 }
 
 interface PendingDelivery {
   id: string
+  orgId: string
   url: string
   secret: string
   eventType: string
@@ -70,6 +77,9 @@ export class WebhookDispatcher {
   private timer: NodeJS.Timeout | null = null
   private stopped = true
   private ticking = false
+  /** Deliveries under way on this node, by id, with their organization. */
+  private readonly inFlight = new Map<string, string>()
+  private readonly running = new Set<Promise<void>>()
 
   constructor(private readonly deps: WebhookDispatcherDeps) {}
 
@@ -85,6 +95,11 @@ export class WebhookDispatcher {
       clearTimeout(this.timer)
       this.timer = null
     }
+    await Promise.allSettled([...this.running])
+  }
+
+  private get perOrgInFlight(): number {
+    return this.deps.perOrgInFlight ?? Math.max(1, Math.ceil(this.deps.batchSize / 2))
   }
 
   private scheduleNext(): void {
@@ -98,10 +113,26 @@ export class WebhookDispatcher {
     if (this.ticking || this.stopped) return
     this.ticking = true
 
+    /*
+     * The cycle no longer waits for its batch. It used to: one tenant's
+     * receivers that hang until the timeout held every cycle — and every other
+     * tenant — for that long. Now each cycle fills the free slots and leaves,
+     * and each delivery frees its slot when it ends.
+     */
     try {
-      const pending = await this.claim()
-      if (pending.length === 0) return
-      await Promise.allSettled(pending.map((delivery) => this.deliver(delivery)))
+      const free = this.deps.batchSize - this.inFlight.size
+      if (free <= 0) return
+      const pending = await this.claim(free)
+      for (const delivery of pending) {
+        this.inFlight.set(delivery.id, delivery.orgId)
+        const run: Promise<void> = this.deliver(delivery)
+          .catch((error) => this.deps.logger.error({ err: error }, 'webhook delivery failed'))
+          .finally(() => {
+            this.inFlight.delete(delivery.id)
+            this.running.delete(run)
+          })
+        this.running.add(run)
+      }
     } catch (error) {
       this.deps.logger.error({ err: error }, 'webhook cycle failed')
     } finally {
@@ -109,29 +140,57 @@ export class WebhookDispatcher {
     }
   }
 
-  /** Same strategy as the outbox: the conditional UPDATE is what guarantees exclusivity. */
-  private async claim(): Promise<PendingDelivery[]> {
+  /**
+   * Same strategy as the outbox: the conditional UPDATE is what guarantees exclusivity.
+   *
+   * Taken in turns across organizations — each one's oldest first, then each
+   * one's second — and never more than an organization's remaining room. The
+   * plain oldest-first order let one tenant with many deliveries fill every
+   * slot ahead of everyone else.
+   */
+  private async claim(free: number): Promise<PendingDelivery[]> {
+    const cap = this.perOrgInFlight
+    const busy: Record<string, number> = {}
+    for (const orgId of this.inFlight.values()) busy[orgId] = (busy[orgId] ?? 0) + 1
     const result = await this.deps.db.execute(sql`
+      WITH due_orgs AS (
+        SELECT DISTINCT d.org_id
+        FROM webhook_deliveries d
+        JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
+        WHERE d.status IN ('pending', 'retrying') AND d.available_at <= now()
+      ),
+      ranked AS (
+        SELECT x.id, x.created_at, x.turn
+        FROM due_orgs o
+        CROSS JOIN LATERAL (
+          SELECT d.id, d.created_at, row_number() OVER (ORDER BY d.created_at) AS turn
+          FROM webhook_deliveries d
+          JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
+          WHERE d.org_id = o.org_id
+            AND d.status IN ('pending', 'retrying')
+            AND d.available_at <= now()
+          ORDER BY d.created_at
+          LIMIT GREATEST(0, ${cap} - COALESCE((${JSON.stringify(busy)}::jsonb ->> o.org_id::text)::int, 0))
+        ) x
+      ),
+      picked AS (
+        SELECT id FROM ranked ORDER BY turn, created_at LIMIT ${free}
+      )
       UPDATE webhook_deliveries d
       SET status = 'delivering', attempts = d.attempts + 1
       FROM webhooks w
       WHERE d.webhook_id = w.id
         AND w.active = true
         AND d.status IN ('pending', 'retrying')
-        AND d.id IN (
-          SELECT id FROM webhook_deliveries
-          WHERE status IN ('pending', 'retrying')
-            AND available_at <= now()
-          ORDER BY created_at
-          LIMIT ${this.deps.batchSize}
-        )
-      RETURNING d.id, d.event_type, d.payload, d.attempts, d.max_attempts, w.url, w.secret
+        AND d.id IN (SELECT id FROM picked)
+      RETURNING d.id, d.org_id, d.event_type, d.payload, d.attempts, d.max_attempts, w.url, w.secret
     `)
 
     return [...result].map((row) => {
       const r = row as Record<string, unknown>
       return {
         id: String(r.id),
+        orgId: String(r.org_id),
         url: String(r.url),
         secret: openWebhookSecret(String(r.secret), this.deps.encryptionKey),
         eventType: String(r.event_type),

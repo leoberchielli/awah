@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { type AuthContext, requireAuth } from '../../auth/plugin'
 import { coversAll } from '../../auth/scope'
 import { randomToken } from '../../lib/crypto'
-import { forbidden, notFound } from '../../lib/errors'
+import { conflict, forbidden, notFound } from '../../lib/errors'
 import { assertPublicTarget, targetPolicy } from '../../lib/net-guard'
 import { replayDeadDeliveries, WEBHOOK_EVENTS } from '../../webhooks/emit'
 import { sealWebhookSecret } from '../../webhooks/secret'
@@ -101,23 +101,38 @@ export async function webhookRoutes(app: FastifyInstance) {
       await assertPublicTarget(request.body.url, targetPolicy(app.env))
       const secret = randomToken(32)
 
-      const [webhook] = await app.db
-        .insert(schema.webhooks)
-        .values({
-          orgId: auth.orgId,
-          url: request.body.url,
-          secret: sealWebhookSecret(secret, encryptionKey),
-          events: request.body.events,
-          sessionScope: request.body.sessionScope ?? null,
-        })
-        .returning({
-          id: schema.webhooks.id,
-          url: schema.webhooks.url,
-          events: schema.webhooks.events,
-          sessionScope: schema.webhooks.sessionScope,
-          active: schema.webhooks.active,
-          createdAt: schema.webhooks.createdAt,
-        })
+      const [webhook] = await app.db.transaction(async (tx) => {
+        // Counted under a lock per organization, so two creations at once cannot both fit.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`webhooks:${auth.orgId}`}, 0))`,
+        )
+        const [existing] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(schema.webhooks)
+          .where(eq(schema.webhooks.orgId, auth.orgId))
+        if ((existing?.count ?? 0) >= app.env.WEBHOOK_MAX_PER_ORG) {
+          throw conflict(
+            `This organization already has ${app.env.WEBHOOK_MAX_PER_ORG} webhooks, the limit. Remove one before adding another.`,
+          )
+        }
+        return tx
+          .insert(schema.webhooks)
+          .values({
+            orgId: auth.orgId,
+            url: request.body.url,
+            secret: sealWebhookSecret(secret, encryptionKey),
+            events: request.body.events,
+            sessionScope: request.body.sessionScope ?? null,
+          })
+          .returning({
+            id: schema.webhooks.id,
+            url: schema.webhooks.url,
+            events: schema.webhooks.events,
+            sessionScope: schema.webhooks.sessionScope,
+            active: schema.webhooks.active,
+            createdAt: schema.webhooks.createdAt,
+          })
+      })
 
       if (!webhook) throw new Error('failed to create webhook')
       return reply.code(201).send({ webhook, secret })

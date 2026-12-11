@@ -265,6 +265,12 @@ migrations 0009–0012 and a maintenance window on large `messages` tables; see
 - `docker-compose.yml` publishes no database port, requires secrets from `.env`
   and defaults to production.
 - CI: actions pinned by SHA, read-only token, Dependabot cooldown, Semgrep clean.
+- Hostile destinations: an invalid status, an upgrade or silence is an ordinary
+  error; bodies are read by one capped reader in 64 KiB blocks; an abandoned
+  answer gives its socket back.
+- Webhook dispatcher shares its slots across organizations (at most half the
+  batch in flight per organization) and no longer waits for a whole batch;
+  `WEBHOOK_MAX_PER_ORG` (default 25) bounds subscriptions per organization.
 
 ### Fixed
 
