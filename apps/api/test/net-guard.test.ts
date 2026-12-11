@@ -5,6 +5,7 @@ import {
   assertPublicTarget,
   isPrivateAddress,
   parseAllowlist,
+  readBodyCapped,
   safeFetch,
 } from '../src/lib/net-guard'
 
@@ -768,4 +769,91 @@ describe('an abandoned response body', () => {
     // The very last one may still be held by the current job.
     expect(left).toBeLessThanOrEqual(1)
   })
+})
+
+/**
+ * A chunked answer of one-byte chunks used to cost about a hundred bytes of
+ * heap per byte of body, and stall the event loop for seconds: ten Typebot
+ * calls at once took the process past its heap (exit 134).
+ */
+describe('a body sent in one-byte chunks', () => {
+  let server: import('node:net').Server
+  let port = 0
+  let endless = true
+
+  beforeAll(async () => {
+    const net = await import('node:net')
+    const piece = Buffer.from('1\r\nx\r\n'.repeat(16 * 1024))
+    server = net.createServer((socket) => {
+      socket.on('error', () => {})
+      socket.once('data', () => {
+        socket.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n')
+        if (!endless) {
+          socket.end(`${'1\r\nx\r\n'.repeat(3000)}0\r\n\r\n`)
+          return
+        }
+        const pump = () => {
+          while (!socket.destroyed && socket.write(piece)) {}
+        }
+        socket.on('drain', pump)
+        pump()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = (server.address() as AddressInfo).port
+  })
+
+  afterAll(async () => {
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  const read = async (maxBytes: number) => {
+    const response = await safeFetch(
+      `http://tiny.test:${port}/`,
+      {},
+      {
+        allowPrivate: true,
+        resolve: async () => ['127.0.0.1'],
+        maxBytes,
+        timeoutMs: 20_000,
+      },
+    )
+    return readBodyCapped(response, maxBytes)
+  }
+
+  it('reads a finished body whole, whatever its pieces', async () => {
+    endless = false
+    try {
+      expect((await read(1024 * 1024)).toString()).toBe('x'.repeat(3000))
+    } finally {
+      endless = true
+    }
+  })
+
+  it('ten Typebot calls at once stay within a few ceilings of memory and keep the loop free', async () => {
+    const { monitorEventLoopDelay } = await import('node:perf_hooks')
+    const { TypebotClient } = await import('../src/integrations/typebot/client')
+    const cap = 1024 * 1024
+    const lag = monitorEventLoopDelay({ resolution: 10 })
+    const before = process.memoryUsage().heapUsed
+    let peak = before
+    const sampler = setInterval(() => {
+      peak = Math.max(peak, process.memoryUsage().heapUsed)
+    }, 20)
+    lag.enable()
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 10 }, () =>
+        new TypebotClient({ baseUrl: `http://tiny.test:${port}`, typebotId: 'flow' } as never, {
+          allowPrivate: true,
+          resolve: async () => ['127.0.0.1'],
+        }).start('oi'),
+      ),
+    )
+    lag.disable()
+    clearInterval(sampler)
+
+    for (const outcome of outcomes) expect(outcome.status).toBe('rejected')
+    expect(peak - before).toBeLessThan(3 * 10 * cap)
+    expect(lag.max / 1e6).toBeLessThan(200)
+  }, 120_000)
 })

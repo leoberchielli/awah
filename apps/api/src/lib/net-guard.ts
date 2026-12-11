@@ -437,18 +437,7 @@ function pinnedRequest(
             return
           }
 
-          let total = 0
-          const capped = new Transform({
-            transform(chunk: Buffer, _encoding, done) {
-              total += chunk.length
-              if (maxBytes !== undefined && total > maxBytes) {
-                done(new Error(`The response is larger than the ${maxBytes}-byte limit.`))
-                response.destroy()
-                return
-              }
-              done(null, chunk)
-            },
-          })
+          const capped = cappedBody(maxBytes, () => response.destroy())
           response.on('error', (error) => capped.destroy(error))
           response.on('aborted', () => capped.destroy(new Error('The response was cut short.')))
           response.pipe(capped)
@@ -500,6 +489,116 @@ function pinnedRequest(
     if (init.body !== undefined) request.write(init.body)
     request.end()
   })
+}
+
+/** Ceiling on an integration's answer (HTTP connector, Chatwoot, Typebot). */
+export const MAX_ANSWER_BYTES = 1024 * 1024
+
+/** Size of the blocks the body is handed on in. */
+const BODY_BLOCK = 64 * 1024
+
+/**
+ * The body, counted by bytes and handed on in blocks.
+ *
+ * A chunked answer of one-byte chunks used to travel as one object per byte —
+ * Buffer, Uint8Array, stream entry, reader entry — about a hundred times its
+ * size in memory, and ten of them at once took the process past its heap.
+ * Here every piece is copied into a 64 KiB block and only whole blocks go on,
+ * and a body split into absurdly many pieces is refused outright: the parser's
+ * work per piece is the one cost the copy cannot remove.
+ */
+function cappedBody(maxBytes: number | undefined, stopSource: () => void): Transform {
+  const maxPieces =
+    maxBytes === undefined ? Number.POSITIVE_INFINITY : 4096 + Math.floor(maxBytes / 256)
+  let total = 0
+  let pieces = 0
+  let block: Buffer | null = null
+  let filled = 0
+  // Destroyed here and now: an error through the callback lands a tick later,
+  // after the source's own 'aborted', and the reason would read "cut short".
+  const refuse = (stream: Transform, message: string) => {
+    block = null
+    stream.destroy(new Error(message))
+    stopSource()
+  }
+  return new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      total += chunk.length
+      pieces += 1
+      if (maxBytes !== undefined && total > maxBytes) {
+        refuse(this, `The response is larger than the ${maxBytes}-byte limit.`)
+        return
+      }
+      if (pieces > maxPieces) {
+        refuse(this, 'The response arrived in too many pieces.')
+        return
+      }
+      let offset = 0
+      while (offset < chunk.length) {
+        if (!block) {
+          block = Buffer.allocUnsafe(BODY_BLOCK)
+          filled = 0
+        }
+        const copied = chunk.copy(block, filled, offset)
+        filled += copied
+        offset += copied
+        if (filled === BODY_BLOCK) {
+          this.push(block)
+          block = null
+        }
+      }
+      done()
+    },
+    flush(done) {
+      if (block && filled > 0) this.push(block.subarray(0, filled))
+      block = null
+      done()
+    },
+  })
+}
+
+/**
+ * Reads a whole body, at most `maxBytes`, into one buffer.
+ *
+ * The only way a caller reads an answer it keeps: `text()` and
+ * `arrayBuffer()` know no ceiling and keep every piece as it came. The buffer
+ * grows by doubling, so the memory is the body and not the number of pieces;
+ * the ceiling is checked on bytes, Content-Length is not trusted, and an error
+ * on the way — the ceiling, a reset, the deadline — is an error, never a
+ * shorter body.
+ */
+export async function readBodyCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  const tooLarge = () => new Error(`The response is larger than the ${maxBytes}-byte limit.`)
+  const declared = Number(response.headers.get('content-length'))
+  if (response.headers.has('content-length') && Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined)
+    throw tooLarge()
+  }
+  if (!response.body) return Buffer.alloc(0)
+
+  const reader = response.body.getReader()
+  let buffer = Buffer.allocUnsafe(Math.min(maxBytes, BODY_BLOCK))
+  let length = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (length + value.byteLength > maxBytes) throw tooLarge()
+      if (length + value.byteLength > buffer.length) {
+        const grown = Buffer.allocUnsafe(
+          Math.min(maxBytes, Math.max(buffer.length * 2, length + value.byteLength)),
+        )
+        buffer.copy(grown, 0, 0, length)
+        buffer = grown
+      }
+      buffer.set(value, length)
+      length += value.byteLength
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined)
+    throw error
+  }
+  return buffer.subarray(0, length)
 }
 
 /**

@@ -1,4 +1,9 @@
-import { type OutboundOptions, safeFetch } from '../../lib/net-guard'
+import {
+  MAX_ANSWER_BYTES,
+  type OutboundOptions,
+  readBodyCapped,
+  safeFetch,
+} from '../../lib/net-guard'
 import type { TypebotConfig } from '../config'
 
 export class TypebotError extends Error {
@@ -96,13 +101,13 @@ export class TypebotClient {
           fetchImpl: this.options.fetch,
           allowPrivate: this.options.allowPrivate,
           allowlist: this.options.allowlist,
-          maxBytes: 1024 * 1024,
+          maxBytes: MAX_ANSWER_BYTES,
           resolve: this.options.resolve,
           field: 'Typebot address',
         },
       )
 
-      const text = await response.text()
+      const text = (await readBodyCapped(response, MAX_ANSWER_BYTES)).toString('utf8')
       const parsed = text ? safeJson(text) : null
 
       if (!response.ok) {

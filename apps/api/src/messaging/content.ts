@@ -2,7 +2,7 @@ import { and, type Database, eq, type MessageType, schema, sql } from '@awah/db'
 import { z } from 'zod'
 import type { MessageKeyRef, OutboundContent, OutboundMedia, QuotedRef } from '../engines/types'
 import { badRequest, notFound } from '../lib/errors'
-import { safeFetch } from '../lib/net-guard'
+import { readBodyCapped, safeFetch } from '../lib/net-guard'
 
 /**
  * Media in a send request: a URL the gateway fetches, or the bytes in base64.
@@ -328,20 +328,14 @@ export function mediaFetchPolicy(env: { MEDIA_MAX_BYTES: number }): MediaFetchOp
 
 /** Reads a response body up to a ceiling, without trusting Content-Length. */
 async function readCapped(response: Response, maxBytes: number): Promise<Buffer> {
-  const declared = Number(response.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new Error(`The media is larger than the ${maxBytes}-byte limit.`)
+  try {
+    return await readBodyCapped(response, maxBytes)
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('The response is larger')) {
+      throw new Error(`The media is larger than the ${maxBytes}-byte limit.`)
+    }
+    throw error
   }
-  if (!response.body) return Buffer.alloc(0)
-
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-    total += chunk.byteLength
-    if (total > maxBytes) throw new Error(`The media is larger than the ${maxBytes}-byte limit.`)
-    chunks.push(Buffer.from(chunk))
-  }
-  return Buffer.concat(chunks)
 }
 
 /**
