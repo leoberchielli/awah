@@ -76,25 +76,6 @@ export class OrgRepository extends TenantRepository {
       })
   }
 
-  async setRole(userId: string, role: Role): Promise<boolean> {
-    const rows = await this.db
-      .update(schema.memberships)
-      .set({ role, updatedAt: new Date() })
-      .where(and(eq(schema.memberships.orgId, this.orgId), eq(schema.memberships.userId, userId)))
-      .returning({ id: schema.memberships.id })
-
-    return rows.length > 0
-  }
-
-  async removeMember(userId: string): Promise<boolean> {
-    const rows = await this.db
-      .delete(schema.memberships)
-      .where(and(eq(schema.memberships.orgId, this.orgId), eq(schema.memberships.userId, userId)))
-      .returning({ id: schema.memberships.id })
-
-    return rows.length > 0
-  }
-
   /**
    * Changes or removes a membership without ever leaving the org with no owner.
    *

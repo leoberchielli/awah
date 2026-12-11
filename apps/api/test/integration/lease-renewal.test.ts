@@ -95,3 +95,68 @@ describe.skipIf(!hasInfra)('ownership renewal when Redis is unreachable', () => 
     await manager.stop(org.orgId, sessionId)
   }, 15_000)
 })
+
+describe.skipIf(!hasInfra)('commands from another replica', () => {
+  let app: FastifyInstance
+  let org: SeededOrg
+
+  beforeAll(async () => {
+    app = await buildApp(loadEnv())
+    await app.ready()
+    org = await seedOrg(app.db)
+  })
+
+  afterAll(async () => {
+    await org?.cleanup()
+    await app?.close()
+  })
+
+  /** Defence in depth: the owner checks the org the command names, for every command. */
+  it('run only for the org that owns the session', async () => {
+    let handler: ((request: Record<string, unknown>) => Promise<unknown>) | undefined
+    const manager = new SessionManager({
+      db: app.db,
+      logger: quiet,
+      nodeId: 'awah-test',
+      encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
+      engineLogLevel: 'silent',
+      lease: {
+        ttl: 60_000,
+        acquire: async () => true,
+        renew: async () => true,
+        release: async () => {},
+        owner: async () => 'awah-test',
+        owners: async () => new Map(),
+      } as unknown as SessionLease,
+      qrCache: {
+        publish: async () => {},
+        clear: async () => {},
+        read: async () => null,
+      } as unknown as QrCache,
+      commands: {
+        claim: async (_id: string, h: typeof handler) => {
+          handler = h
+        },
+        unclaim: async () => {},
+      } as unknown as CommandBus,
+    })
+    const [row] = await app.db
+      .insert(schema.sessions)
+      .values({ orgId: org.orgId, name: `sim-${randomUUID().slice(0, 8)}`, engine: 'simulator' })
+      .returning({ id: schema.sessions.id })
+    const sessionId = row?.id as string
+    await manager.start(org.orgId, sessionId)
+
+    const command = (orgId: string) =>
+      handler?.({
+        id: randomUUID(),
+        sessionId,
+        orgId,
+        command: 'engine',
+        payload: { op: 'resolvePhone', jid: '5511999999999@s.whatsapp.net' },
+      })
+    await expect(command(randomUUID())).rejects.toThrow('not found')
+    await expect(command(org.orgId)).resolves.toBeDefined()
+    await manager.stop(org.orgId, sessionId)
+  })
+})

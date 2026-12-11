@@ -351,7 +351,7 @@ export class SessionManager {
 
     // Starts serving stop, logout and pairing code coming from other replicas.
     await this.deps.commands.claim(sessionId, (request) =>
-      this.handleCommand(orgId, sessionId, request.command, request.payload),
+      this.handleRemote(orgId, sessionId, request),
     )
 
     entry.leaseTimer = setInterval(() => {
@@ -450,6 +450,20 @@ export class SessionManager {
     await this.deps.lease.release(sessionId).catch((error) => {
       this.deps.logger.warn({ err: error, sessionId }, 'failed to release ownership')
     })
+  }
+
+  /**
+   * A command from another replica runs only for the org it names. The routes
+   * already load the session by org and the bus is sealed; this is the second
+   * check, so the owner never acts on a session for an org that is not its own.
+   */
+  private async handleRemote(
+    orgId: string,
+    sessionId: string,
+    request: { orgId: string; command: string; payload?: Record<string, unknown> },
+  ): Promise<unknown> {
+    if (request.orgId !== orgId) throw notFound('Session not found.')
+    return this.handleCommand(orgId, sessionId, request.command, request.payload)
   }
 
   /** Runs a command that arrived from another replica. */
