@@ -242,7 +242,7 @@ v1.0, once the whole thing has been exercised against real traffic at scale.
 
 Fixes from an external audit and its retest; details in each commit and in
 [SECURITY.md](SECURITY.md). **Upgrading needs a stop of every replica before
-migrations 0009–0012 and a maintenance window on large `messages` tables; see
+migrations 0009–0013 and a maintenance window on large `messages` tables; see
 [docs/production.md](docs/production.md#updating).**
 
 - Outbound URLs: private destinations only through `PRIVATE_TARGET_ALLOWLIST`
@@ -268,19 +268,21 @@ migrations 0009–0012 and a maintenance window on large `messages` tables; see
 - Hostile destinations: an invalid status, an upgrade or silence is an ordinary
   error; bodies are read by one capped reader in 64 KiB blocks; an abandoned
   answer gives its socket back.
-- Webhook dispatcher shares its slots across organizations (an equal share of
-  the batch minus one, so one slot is always free for a newcomer) and no
-  longer waits for a whole batch;
-  `WEBHOOK_MAX_PER_ORG` (default 25) bounds subscriptions per organization.
-- Send slots shared across organizations (`OUTBOX_MAX_INFLIGHT_PER_ORG`,
-  `OUTBOX_MAX_INFLIGHT_PER_SESSION`); `media.url` downloads have their own
-  15 s deadline (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` needs the admin
-  role and is logged.
-- Integration calls on incoming messages bounded on the node and per
-  organization, with a bounded wait queue and a per-call deadline
-  (`INTEGRATION_MAX_INFLIGHT`, `INTEGRATION_MAX_INFLIGHT_PER_ORG`,
+- Send slots, webhook delivery slots and integration turns follow the same
+  rules: a fixed share per organization, a reserve for organizations with
+  nothing in flight, and the organization served longest ago first; for sends
+  and webhooks the counts come from the database, across replicas (migration
+  0013). Dispatchers no longer wait for a whole batch and refill a freed slot
+  at once. New variables: `OUTBOX_ORG_SHARE`, `OUTBOX_RESERVE_SHARE`,
+  `OUTBOX_MAX_INFLIGHT_PER_SESSION`, `WEBHOOK_ORG_SHARE`,
+  `WEBHOOK_RESERVE_SHARE`, `WEBHOOK_MAX_PER_ORG`, `INTEGRATION_MAX_INFLIGHT`,
+  `INTEGRATION_MAX_INFLIGHT_PER_ORG`, `INTEGRATION_RESERVE_SHARE`,
   `INTEGRATION_QUEUE_MAX`, `INTEGRATION_QUEUE_MAX_PER_ORG`,
-  `INTEGRATION_TIMEOUT_MS`).
+  `INTEGRATION_TIMEOUT_MS`; see docs/production.md, "Limits per tenant".
+- `media.url` downloads have their own 15 s deadline
+  (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` needs the admin role and is
+  logged; a webhook delivery left `delivering` by a node that died goes back
+  to the queue.
 
 ### Fixed
 

@@ -240,7 +240,7 @@ quando o conjunto estiver exercitado contra tráfego real em escala.
 
 Correções de uma auditoria externa e do reteste; detalhes em cada commit e no
 [SECURITY.pt-BR.md](SECURITY.pt-BR.md). **A atualização exige parar todas as
-réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
+réplicas antes das migrações 0009–0013 e janela de manutenção em tabelas
 `messages` grandes; veja [docs/production.pt-BR.md](docs/production.pt-BR.md#atualizar).**
 
 - URLs de saída: destino privado só por `PRIVATE_TARGET_ALLOWLIST` (host:porta
@@ -269,19 +269,20 @@ réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
 - Destinos hostis: status inválido, upgrade ou silêncio viram erro comum; o
   corpo é lido por um leitor único com teto, em blocos de 64 KiB; resposta
   abandonada devolve o socket.
-- O despachante de webhooks divide as vagas entre organizações (parte igual
-  do lote menos uma, e sempre sobra vaga para quem chega) e não espera mais o
-  lote inteiro;
-  `WEBHOOK_MAX_PER_ORG` (padrão 25) limita as assinaturas por organização.
-- Vagas de envio divididas entre organizações (`OUTBOX_MAX_INFLIGHT_PER_ORG`,
-  `OUTBOX_MAX_INFLIGHT_PER_SESSION`); download de `media.url` com prazo próprio
-  de 15 s (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` exige papel admin e
-  vai para o log.
-- Chamadas às integrações em mensagens recebidas limitadas no nó e por
-  organização, com fila de espera limitada e prazo por chamada
-  (`INTEGRATION_MAX_INFLIGHT`, `INTEGRATION_MAX_INFLIGHT_PER_ORG`,
+- Vagas de envio, vagas de entrega de webhook e vezes nas integrações seguem
+  as mesmas regras: fração fixa por organização, reserva para organizações sem
+  nada em andamento e a organização atendida há mais tempo primeiro; para
+  envios e webhooks as contagens vêm do banco, somando réplicas (migração
+  0013). Os despachantes não esperam mais o lote inteiro e preenchem na hora a
+  vaga liberada. Variáveis novas: `OUTBOX_ORG_SHARE`, `OUTBOX_RESERVE_SHARE`,
+  `OUTBOX_MAX_INFLIGHT_PER_SESSION`, `WEBHOOK_ORG_SHARE`,
+  `WEBHOOK_RESERVE_SHARE`, `WEBHOOK_MAX_PER_ORG`, `INTEGRATION_MAX_INFLIGHT`,
+  `INTEGRATION_MAX_INFLIGHT_PER_ORG`, `INTEGRATION_RESERVE_SHARE`,
   `INTEGRATION_QUEUE_MAX`, `INTEGRATION_QUEUE_MAX_PER_ORG`,
-  `INTEGRATION_TIMEOUT_MS`).
+  `INTEGRATION_TIMEOUT_MS`; veja docs/production.pt-BR.md, "Limites por tenant".
+- Download de `media.url` com prazo próprio de 15 s (`MEDIA_FETCH_TIMEOUT_MS`);
+  `x-awah-bypass-risk` exige papel admin e vai para o log; entrega de webhook
+  deixada em `delivering` por um nó que morreu volta para a fila.
 
 ### Corrigido
 

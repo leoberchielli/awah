@@ -182,7 +182,7 @@ AWAH_IMAGE=ghcr.io/leoberchielli/awah:1.0.0
 `GET /health` returns the version and the commit that are running, so there is no
 doubt about what is live.
 
-**Upgrading across migrations 0009–0012 (security release).** These change
+**Upgrading across migrations 0009–0013 (security release).** These change
 the unique keys the code writes against, so for this one upgrade:
 
 1. **Stop every replica before `migrate` runs.** An older replica still running
@@ -235,21 +235,42 @@ reason enough to check this before deploying.
 
 ## Limits per tenant
 
-One organization must not be able to use up what the others need. These bound
-what a single tenant takes on one node; the defaults suit most installations.
+One organization must not be able to use up what the others need. The send
+slots, the webhook delivery slots and the integration turns follow the same
+three rules:
+
+- **A fixed ceiling per organization** — a share of the node's slots, the same
+  whatever the order in which tenants arrive.
+- **A reserve** — a share of the slots that only an organization with nothing
+  in flight may take, one item at a time.
+- **Turns** — the organization served longest ago goes next; a freed slot does
+  not go back to whoever released it.
+
+For sends and webhooks, "in flight" is read from the database (`sending` /
+`delivering` with a live claim) and the claim runs under an advisory lock, so
+the ceilings hold across replicas. A newcomer with one item is taken on the
+next cycle while a reserved slot is free. The arithmetic limit: with the
+defaults, about 14 cooperating organizations (4 filling their share of the
+general slots, 10 taking one reserved slot each) can occupy a node's 50 send
+slots; a newcomer then takes the first slot that frees — ahead of every
+organization already served — so its wait is bounded by the deadline of the
+items in flight (`MEDIA_FETCH_TIMEOUT_MS`, `WEBHOOK_TIMEOUT_MS`).
 
 | Variable | Default | What it bounds |
 | --- | --- | --- |
-| `OUTBOX_MAX_CONCURRENT` | 50 | Send slots on the node. Each organization with work gets an equal share minus one, so one slot stays free for whoever arrives next |
-| `OUTBOX_MAX_INFLIGHT_PER_ORG` | 25 | Sends one organization may have in flight |
-| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends one session may have in flight |
+| `OUTBOX_MAX_CONCURRENT` | 50 | Send slots on the node |
+| `OUTBOX_ORG_SHARE` | 0.2 | Share of those slots one organization may hold, across replicas (10 of 50) |
+| `OUTBOX_RESERVE_SHARE` | 0.2 | Share kept for organizations with nothing in flight (10 of 50) |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends one session may have in flight, across replicas |
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time; it holds a send slot, so it is short |
-| `WEBHOOK_BATCH_SIZE` | 20 | Webhook deliveries in flight on the node, shared the same way as the send slots |
+| `WEBHOOK_BATCH_SIZE` | 20 | Webhook delivery slots on the node |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | The same rules for webhook deliveries (4 of 20 each). A single-tenant installation can set `WEBHOOK_ORG_SHARE=1` |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
-| `INTEGRATION_MAX_INFLIGHT` | 32 | Incoming messages with the integrations (Chatwoot, Typebot, HTTP) at once on the node |
+| `INTEGRATION_MAX_INFLIGHT` | 32 | Calls to the integrations (Chatwoot, Typebot, HTTP) at once on the node |
 | `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | The same, per organization |
-| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Messages waiting for a turn; past these the forward is dropped and logged (`integrations busy`) — the message itself is still stored and announced |
-| `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each call to an integration; caps the HTTP connector's own `timeoutMs` |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Share of the integration turns kept for organizations with nothing in flight |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Calls waiting for a turn; past these the forward is dropped and logged (`integrations busy`) — the message itself is still stored and announced |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each call to an integration; caps the HTTP connector's own `timeoutMs`. A retry waits for its backoff without a turn |
 
 ## What to monitor
 

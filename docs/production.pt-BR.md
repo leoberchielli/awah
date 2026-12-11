@@ -181,7 +181,7 @@ AWAH_IMAGE=ghcr.io/leoberchielli/awah:1.0.0
 `GET /health` devolve a versão e o commit que estão rodando, para não haver
 dúvida sobre o que está no ar.
 
-**Atualizar passando pelas migrações 0009–0012 (versão de segurança).** Elas
+**Atualizar passando pelas migrações 0009–0013 (versão de segurança).** Elas
 mudam as chaves únicas em que o código grava, então, nesta atualização:
 
 1. **Pare todas as réplicas antes de o `migrate` rodar.** Uma réplica antiga
@@ -234,22 +234,42 @@ de sobra para conferir isso antes de subir.
 
 ## Limites por tenant
 
-Uma organização não pode esgotar o que as outras precisam. Estas variáveis
-limitam o que um tenant ocupa num nó; os padrões servem à maioria das
-instalações.
+Uma organização não pode esgotar o que as outras precisam. As vagas de envio,
+as de entrega de webhook e as vezes nas integrações seguem as mesmas três
+regras:
+
+- **Teto fixo por organização**: uma fração das vagas do nó, igual qualquer
+  que seja a ordem de chegada dos tenants.
+- **Reserva**: uma fração das vagas que só uma organização sem nada em
+  andamento pode tomar, um item por vez.
+- **Vez**: a organização atendida há mais tempo vai primeiro; a vaga liberada
+  não volta para quem a liberou.
+
+Para envios e webhooks, "em andamento" é lido do banco (`sending` /
+`delivering` com claim válido) e o claim roda sob trava consultiva, então os
+tetos valem entre réplicas. Uma organização nova com um item é atendida no
+ciclo seguinte enquanto houver vaga reservada livre. O limite aritmético: com
+os padrões, cerca de 14 organizações coordenadas (4 enchendo sua parte das
+vagas gerais e 10 tomando uma vaga reservada cada) ocupam as 50 vagas de envio
+de um nó; a organização nova pega então a primeira vaga que liberar, à frente
+de todas as já atendidas, e a espera fica limitada pelo prazo dos itens em
+andamento (`MEDIA_FETCH_TIMEOUT_MS`, `WEBHOOK_TIMEOUT_MS`).
 
 | Variável | Padrão | O que limita |
 | --- | --- | --- |
-| `OUTBOX_MAX_CONCURRENT` | 50 | Vagas de envio no nó. Cada organização com trabalho recebe uma parte igual menos uma, e sempre sobra uma vaga para quem chega |
-| `OUTBOX_MAX_INFLIGHT_PER_ORG` | 25 | Envios de uma organização em andamento |
-| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios de uma sessão em andamento |
+| `OUTBOX_MAX_CONCURRENT` | 50 | Vagas de envio no nó |
+| `OUTBOX_ORG_SHARE` | 0.2 | Fração dessas vagas que uma organização pode ocupar, somando réplicas (10 de 50) |
+| `OUTBOX_RESERVE_SHARE` | 0.2 | Fração reservada a organizações sem nada em andamento (10 de 50) |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios de uma sessão em andamento, somando réplicas |
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio; ocupa uma vaga, por isso é curto |
-| `WEBHOOK_BATCH_SIZE` | 20 | Entregas de webhook em andamento no nó, divididas como as vagas de envio |
+| `WEBHOOK_BATCH_SIZE` | 20 | Vagas de entrega de webhook no nó |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | As mesmas regras para webhooks (4 de 20 cada). Instalação de um tenant só pode usar `WEBHOOK_ORG_SHARE=1` |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
-| `INTEGRATION_MAX_INFLIGHT` | 32 | Mensagens recebidas em andamento nas integrações (Chatwoot, Typebot, HTTP) no nó |
+| `INTEGRATION_MAX_INFLIGHT` | 32 | Chamadas às integrações (Chatwoot, Typebot, HTTP) ao mesmo tempo no nó |
 | `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | O mesmo, por organização |
-| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Mensagens esperando a vez; além disso o encaminhamento é descartado e registrado no log (`integrations busy`) — a mensagem em si continua gravada e anunciada |
-| `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração; limita o `timeoutMs` do próprio conector HTTP |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Fração das vezes nas integrações reservada a organizações sem nada em andamento |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Chamadas esperando a vez; além disso o encaminhamento é descartado e registrado no log (`integrations busy`) — a mensagem em si continua gravada e anunciada |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração; limita o `timeoutMs` do conector HTTP. Uma nova tentativa espera o backoff sem ocupar vez |
 
 ## O que monitorar
 

@@ -243,6 +243,8 @@ const envSchema = z.object({
   INTEGRATION_QUEUE_MAX_PER_ORG: z.coerce.number().int().positive().max(100_000).default(100),
   /** Deadline of each call to an integration; caps the HTTP connector's own setting. */
   INTEGRATION_TIMEOUT_MS: z.coerce.number().int().min(500).max(60_000).default(10_000),
+  /** Share of the integration turns only an organization with nothing in flight may take. */
+  INTEGRATION_RESERVE_SHARE: z.coerce.number().min(0).lt(1).default(0.2),
 
   /** How often to purge content the retention policy has expired. */
   RETENTION_SWEEP_MS: z.coerce.number().int().positive().default(600_000),

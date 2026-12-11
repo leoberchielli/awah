@@ -62,6 +62,7 @@ export const workersPlugin = fp(
         maxQueued: app.env.INTEGRATION_QUEUE_MAX,
         maxQueuedPerOrg: app.env.INTEGRATION_QUEUE_MAX_PER_ORG,
         callTimeoutMs: app.env.INTEGRATION_TIMEOUT_MS,
+        reserveShare: app.env.INTEGRATION_RESERVE_SHARE,
       },
     })
     app.decorate('integrations', integrations)

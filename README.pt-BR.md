@@ -885,12 +885,16 @@ o balanceador escolhesse o nó.
 
 **Limites por tenant.** Uma organização não esgota as vagas de envio, de
 webhook nem as chamadas às integrações de que as outras precisam. As vagas de
-envio e de webhook são divididas igualmente entre as organizações com trabalho,
-e sempre sobra uma para quem chega.
+envio, de webhook e as vezes nas integrações têm fração fixa por organização,
+reserva para organizações sem nada em andamento, e a organização atendida há
+mais tempo vai primeiro.
 
 | Variável | Padrão | O que limita |
 | --- | --- | --- |
-| `OUTBOX_MAX_INFLIGHT_PER_ORG` / `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 25 / 10 | Envios em andamento por organização / sessão |
+| `OUTBOX_ORG_SHARE` / `OUTBOX_RESERVE_SHARE` | 0.2 / 0.2 | Fração das vagas de envio que uma organização pode ocupar (somando réplicas) / reservada a organizações sem nada em andamento |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios em andamento por sessão |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | O mesmo para entregas de webhook |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Vezes nas integrações reservadas a organizações sem nada em andamento |
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
 | `INTEGRATION_MAX_INFLIGHT` / `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 32 / 8 | Chamadas às integrações em mensagens recebidas, nó / organização |

@@ -909,13 +909,16 @@ operations would work or not depending on which node the load balancer picked.
 | `COMMAND_TIMEOUT_MS` | 10000 | Wait for a response from another node |
 
 **Limits per tenant.** One organization cannot use up the send slots, webhook
-slots or integration calls the others need. Send and webhook slots are shared
-equally among the organizations with work, with one always free for a
-newcomer.
+slots or integration calls the others need: each has a fixed share per
+organization, a reserve for organizations with nothing in flight, and the
+organization served longest ago goes first.
 
 | Variable | Default | What it bounds |
 | --- | --- | --- |
-| `OUTBOX_MAX_INFLIGHT_PER_ORG` / `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 25 / 10 | Sends in flight per organization / session |
+| `OUTBOX_ORG_SHARE` / `OUTBOX_RESERVE_SHARE` | 0.2 / 0.2 | Share of the send slots one organization may hold (across replicas) / kept for organizations with nothing in flight |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends in flight per session |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | The same for webhook deliveries |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Integration turns kept for organizations with nothing in flight |
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
 | `INTEGRATION_MAX_INFLIGHT` / `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 32 / 8 | Integration calls on incoming messages, node / organization |

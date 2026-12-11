@@ -67,6 +67,8 @@ export interface IntegrationLimits {
   maxQueuedPerOrg: number
   /** Deadline of each call to Chatwoot or Typebot; the HTTP connector's own setting is capped by it. */
   callTimeoutMs: number
+  /** Share of the turns only an organization with nothing in flight may take. */
+  reserveShare: number
 }
 
 const DEFAULT_LIMITS: IntegrationLimits = {
@@ -75,11 +77,15 @@ const DEFAULT_LIMITS: IntegrationLimits = {
   maxQueued: 1000,
   maxQueuedPerOrg: 100,
   callTimeoutMs: 10_000,
+  reserveShare: 0.2,
 }
 
-interface Waiting {
-  orgId: string
-  start: () => void
+/** No room to wait for a turn: the call is dropped, and said so. */
+export class IntegrationsBusyError extends Error {
+  constructor() {
+    super('Integrations are busy; the message was not forwarded.')
+    this.name = 'IntegrationsBusyError'
+  }
 }
 
 /** Three attempts over ~7 s cover a container restart on the other side. */
@@ -100,68 +106,81 @@ export class IntegrationDispatcher {
   private readonly limits: IntegrationLimits
   private active = 0
   private readonly activeByOrg = new Map<string, number>()
-  private readonly waiting: Waiting[] = []
-  private readonly waitingByOrg = new Map<string, number>()
+  /** Calls waiting for a turn, one queue per organization. */
+  private readonly waiting = new Map<string, Array<() => void>>()
+  private waitingTotal = 0
+  /** When each organization last got a turn: the one that waited longest goes next. */
+  private readonly servedAt = new Map<string, number>()
+  private servedClock = 0
 
   constructor(private readonly deps: IntegrationDispatcherDeps) {
     this.limits = { ...DEFAULT_LIMITS, ...deps.limits }
   }
 
+  private get reserve(): number {
+    const share = this.limits.reserveShare
+    return share === 0 ? 0 : Math.max(1, Math.ceil(this.limits.maxInFlight * share))
+  }
+
   /**
-   * A turn with the integrations, or null when there is no room to wait.
+   * Runs one call to an integration in a turn, and only that call.
    *
-   * Whoever has room starts at once; the rest wait in arrival order, and a
-   * freed turn goes to the first one whose organization is under its own
-   * ceiling — so one organization's backlog never keeps another waiting.
+   * A turn is held while the call runs, never across a retry's wait: three
+   * attempts with backoff used to keep it ~30 s. Waiting is per organization,
+   * and a freed turn goes to the organization served longest ago — not back
+   * to the one that just released it, as a single FIFO did. A share of the
+   * turns is kept for organizations with nothing in flight.
    */
-  private async acquire(orgId: string): Promise<(() => void) | null> {
-    const release = () => {
+  private async withTurn<T>(orgId: string, call: () => Promise<T>): Promise<T> {
+    const queue = this.waiting.get(orgId) ?? []
+    if (this.waitingTotal >= this.limits.maxQueued || queue.length >= this.limits.maxQueuedPerOrg) {
+      throw new IntegrationsBusyError()
+    }
+    await new Promise<void>((start) => {
+      queue.push(start)
+      this.waiting.set(orgId, queue)
+      this.waitingTotal += 1
+      this.wake()
+    })
+    try {
+      return await call()
+    } finally {
       this.active -= 1
       const left = (this.activeByOrg.get(orgId) ?? 1) - 1
       if (left > 0) this.activeByOrg.set(orgId, left)
       else this.activeByOrg.delete(orgId)
-      this.wakeNext()
+      this.wake()
     }
-    if (this.hasRoom(orgId)) {
-      this.take(orgId)
-      return release
-    }
-    const queuedForOrg = this.waitingByOrg.get(orgId) ?? 0
-    if (
-      this.waiting.length >= this.limits.maxQueued ||
-      queuedForOrg >= this.limits.maxQueuedPerOrg
-    ) {
-      return null
-    }
-    this.waitingByOrg.set(orgId, queuedForOrg + 1)
-    await new Promise<void>((start) => this.waiting.push({ orgId, start }))
-    return release
   }
 
-  private hasRoom(orgId: string): boolean {
-    return (
-      this.active < this.limits.maxInFlight &&
-      (this.activeByOrg.get(orgId) ?? 0) < this.limits.maxInFlightPerOrg
-    )
+  private canStart(orgId: string): boolean {
+    const mine = this.activeByOrg.get(orgId) ?? 0
+    if (mine >= this.limits.maxInFlightPerOrg) return false
+    if (this.active < this.limits.maxInFlight - this.reserve) return true
+    // The reserve: only for an organization with nothing in flight.
+    return this.active < this.limits.maxInFlight && mine === 0
   }
 
-  private take(orgId: string): void {
-    this.active += 1
-    this.activeByOrg.set(orgId, (this.activeByOrg.get(orgId) ?? 0) + 1)
-  }
-
-  private wakeNext(): void {
-    for (let i = 0; i < this.waiting.length && this.active < this.limits.maxInFlight; i++) {
-      const next = this.waiting[i] as Waiting
-      if (!this.hasRoom(next.orgId)) continue
-      this.waiting.splice(i, 1)
-      i -= 1
-      const queued = (this.waitingByOrg.get(next.orgId) ?? 1) - 1
-      if (queued > 0) this.waitingByOrg.set(next.orgId, queued)
-      else this.waitingByOrg.delete(next.orgId)
-      this.take(next.orgId)
-      next.start()
+  private wake(): void {
+    for (;;) {
+      const next = [...this.waiting.keys()]
+        .filter((orgId) => this.canStart(orgId))
+        .sort((a, b) => (this.servedAt.get(a) ?? -1) - (this.servedAt.get(b) ?? -1))[0]
+      if (next === undefined) return
+      const queue = this.waiting.get(next) as Array<() => void>
+      const start = queue.shift() as () => void
+      if (queue.length === 0) this.waiting.delete(next)
+      this.waitingTotal -= 1
+      this.active += 1
+      this.activeByOrg.set(next, (this.activeByOrg.get(next) ?? 0) + 1)
+      this.servedAt.set(next, ++this.servedClock)
+      start()
     }
+  }
+
+  /** Attempts with backoff; each attempt takes its own turn, the waits take none. */
+  private retry<T>(orgId: string, attempts: number, action: () => Promise<T>): Promise<T> {
+    return retry(attempts, () => this.withTurn(orgId, action))
   }
 
   /**
@@ -190,25 +209,7 @@ export class IntegrationDispatcher {
       return
     }
     if (integrations.length === 0) return
-
-    const release = await this.acquire(message.orgId)
-    if (!release) {
-      // Dropped, and said so: the message itself is stored and announced; only the forward is lost.
-      this.deps.logger.warn(
-        {
-          orgId: message.orgId,
-          sessionId: message.sessionId,
-          engineMessageId: message.engineMessageId,
-        },
-        'integrations busy: incoming message not forwarded',
-      )
-      return
-    }
-    try {
-      await this.forward(message, integrations)
-    } finally {
-      release()
-    }
+    await this.forward(message, integrations)
   }
 
   private async forward(
@@ -229,6 +230,19 @@ export class IntegrationDispatcher {
           await clearIntegrationError(this.deps.db, integration.row.id)
         }
       } catch (error) {
+        if (error instanceof IntegrationsBusyError) {
+          // Dropped, and said so: the message itself is stored and announced; only the forward is lost.
+          this.deps.logger.warn(
+            {
+              orgId: message.orgId,
+              sessionId: message.sessionId,
+              engineMessageId: message.engineMessageId,
+              integrationId: integration.row.id,
+            },
+            'integrations busy: incoming message not forwarded',
+          )
+          continue
+        }
         const text = error instanceof Error ? error.message : 'unknown failure'
 
         this.deps.logger.error(
@@ -248,7 +262,7 @@ export class IntegrationDispatcher {
     const client = this.createChatwoot(integration.config)
     const number = digitsOnly(message.chatId)
 
-    const link = await retry(MAX_ATTEMPTS, async () => {
+    const link = await this.retry(message.orgId, MAX_ATTEMPTS, async () => {
       const existing = await findLink(this.deps.db, integration.row.id, message.chatId)
       if (existing) return existing
 
@@ -271,7 +285,7 @@ export class IntegrationDispatcher {
       })
     })
 
-    await retry(MAX_ATTEMPTS, () =>
+    await this.retry(message.orgId, MAX_ATTEMPTS, () =>
       client.buildIncomingMessage({
         conversationId: link.externalConversationId,
         content: message.body ?? '',
@@ -311,14 +325,16 @@ export class IntegrationDispatcher {
 
     if (link) {
       try {
-        turn = await client.resume(link.externalConversationId, text)
+        turn = await this.withTurn(message.orgId, () =>
+          client.resume(link.externalConversationId, text),
+        )
       } catch (error) {
         // A dead session over there restarts, instead of stranding the contact.
         if (!(error instanceof TypebotError) || !error.sessaoExpirada) throw error
-        turn = await client.start(text)
+        turn = await this.withTurn(message.orgId, () => client.start(text))
       }
     } else {
-      turn = await client.start(text)
+      turn = await this.withTurn(message.orgId, () => client.start(text))
     }
 
     if (turn.sessionId) {
@@ -350,7 +366,7 @@ export class IntegrationDispatcher {
   ): Promise<void> {
     const connector = this.createHttp(integration.config)
 
-    const result = await retry(MAX_ATTEMPTS, () =>
+    const result = await this.retry(message.orgId, MAX_ATTEMPTS, () =>
       connector.send({
         event: 'message.received',
         data: {
@@ -452,10 +468,11 @@ async function retry<T>(attempts: number, action: () => Promise<T>): Promise<T> 
       last = error
 
       const permanente =
-        (error instanceof ChatwootError ||
+        error instanceof IntegrationsBusyError ||
+        ((error instanceof ChatwootError ||
           error instanceof TypebotError ||
           error instanceof HttpConnectorError) &&
-        error.isPermanente
+          error.isPermanente)
       if (permanente || i === attempts - 1) break
 
       await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_MS * 2 ** i))
