@@ -238,6 +238,34 @@ v1.0, once the whole thing has been exercised against real traffic at scale.
 - Configurable request body cap, 1 MiB by default.
 - Boot warning when `METRICS_TOKEN` is not set.
 
+### Security (audit of December 2026)
+
+Fixes from an external audit and its retest; details in each commit and in
+[SECURITY.md](SECURITY.md). **Upgrading needs a stop of every replica before
+migrations 0009–0012 and a maintenance window on large `messages` tables; see
+[docs/production.md](docs/production.md#updating).**
+
+- Outbound URLs: private destinations only through `PRIVATE_TARGET_ALLOWLIST`
+  (exact host:port); `ALLOW_PRIVATE_INTEGRATION_TARGETS` refused in
+  production; every request pinned to the checked IP on its own socket,
+  redirects re-checked; `media.url` never private; IPv6/IPv4-mapped spellings
+  judged by bytes.
+- Sessions reachable only by their org; key `sessionScope` enforced centrally.
+- Inbound message identity is chat + sender + id (phone and LID copies merged
+  through server-attested addressing); announcements claimed atomically;
+  offline-queue deliveries announced with `offline: true`.
+- Retention keeps erased content erased and reaches outbox and webhook copies.
+- Cluster bus and cached QR sealed with HMAC; replay refused cluster-wide;
+  lease steps down before it can expire even when Redis does not answer.
+- Outbox claim token; per-session idempotency; rate limit by verified key or IP.
+- Owners changed only by owners, atomically; existing accounts are not attached
+  by email.
+- Demo guard by matched route; published secrets compared by bytes;
+  `METRICS_TOKEN` required in production; webhook secrets sealed at rest.
+- `docker-compose.yml` publishes no database port, requires secrets from `.env`
+  and defaults to production.
+- CI: actions pinned by SHA, read-only token, Dependabot cooldown, Semgrep clean.
+
 ### Fixed
 
 **An instance that could never be initialized.**

@@ -236,6 +236,37 @@ quando o conjunto estiver exercitado contra tráfego real em escala.
 - Teto de corpo de requisição configurável, 1 MiB por padrão.
 - Aviso no boot quando `METRICS_TOKEN` não está definido.
 
+### Segurança (auditoria de dezembro de 2026)
+
+Correções de uma auditoria externa e do reteste; detalhes em cada commit e no
+[SECURITY.pt-BR.md](SECURITY.pt-BR.md). **A atualização exige parar todas as
+réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
+`messages` grandes; veja [docs/production.pt-BR.md](docs/production.pt-BR.md#atualizar).**
+
+- URLs de saída: destino privado só por `PRIVATE_TARGET_ALLOWLIST` (host:porta
+  exato); `ALLOW_PRIVATE_INTEGRATION_TARGETS` recusada em produção; toda
+  requisição presa ao IP conferido em socket próprio, redirect reconferido;
+  `media.url` nunca privado; grafias de IPv6/IPv4 mapeado julgadas em bytes.
+- Sessão alcançada só pela própria org; `sessionScope` da chave centralizado.
+- Identidade da mensagem recebida é chat + remetente + id (cópias por telefone
+  e LID unidas pelo endereçamento atestado pelo servidor); anúncio com claim
+  atômico; entregas da fila offline anunciadas com `offline: true`.
+- Retenção mantém apagado o que apagou e alcança as cópias no outbox e nos
+  webhooks.
+- Barramento do cluster e QR em cache selados com HMAC; replay recusado no
+  cluster inteiro; a lease larga a sessão antes de vencer mesmo sem resposta
+  do Redis.
+- Token de claim no outbox; idempotência por sessão; rate limit por chave
+  verificada ou IP.
+- Owner só muda por owner, de forma atômica; conta existente não é anexada por
+  e-mail.
+- Guarda da demo pela rota casada; segredos publicados comparados por bytes;
+  `METRICS_TOKEN` obrigatório em produção; segredo de webhook cifrado.
+- `docker-compose.yml` sem porta de banco publicada, segredos obrigatórios via
+  `.env` e produção por padrão.
+- CI: actions fixadas por SHA, token só de leitura, cooldown no Dependabot,
+  Semgrep limpo.
+
 ### Corrigido
 
 **Instância que nunca conseguia ser inicializada.**

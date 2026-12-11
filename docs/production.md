@@ -182,6 +182,39 @@ AWAH_IMAGE=ghcr.io/leoberchielli/awah:1.0.0
 `GET /health` returns the version and the commit that are running, so there is no
 doubt about what is live.
 
+**Upgrading across migrations 0009–0012 (security release).** These change
+the unique keys the code writes against, so for this one upgrade:
+
+1. **Stop every replica before `migrate` runs.** An older replica still running
+   after 0009/0012 writes with `ON CONFLICT` on keys that no longer exist and
+   fails with `42P10` — every inbound message and every send it handles is
+   lost until it is replaced. Rolling updates do not apply here.
+2. **Plan a maintenance window on large databases.** 0009 builds two unique
+   indexes and one plain index on `messages` and backfills `from_jid`; 0010
+   updates `messages` too. Both lock the table while they run.
+3. **0010 does not undo what the old bug already did.** Before it, a
+   redelivered copy could bring back the media descriptor of a message whose
+   content retention had erased, with no expiry. The migration cannot tell
+   such a row apart from one written under "keep forever" (`retention_days =
+   -1`) with certainty, so it does not touch them. For organizations whose
+   retention is not -1, a row with media but no expiry and no body can only
+   come from that bug — this clears them (an org that switched from -1 to a
+   finite retention keeps older rows with no expiry legitimately; exclude it):
+
+```sql
+-- Rows the old purge erased (body gone, expiry cleared) whose media
+-- descriptor a redelivered copy brought back. Review the count first.
+SELECT count(*) FROM messages m JOIN orgs o ON o.id = m.org_id
+WHERE m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+
+UPDATE messages m SET media_ref = NULL, media_file_name = NULL,
+       content_purged_at = coalesce(m.content_purged_at, now())
+FROM orgs o
+WHERE o.id = m.org_id AND m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+```
+
 With multiple replicas, update one at a time. While one restarts, the lease on
 its sessions expires in 15 s and another takes over — the window is the same one
 as a failover.

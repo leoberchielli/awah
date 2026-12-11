@@ -181,6 +181,40 @@ AWAH_IMAGE=ghcr.io/leoberchielli/awah:1.0.0
 `GET /health` devolve a versão e o commit que estão rodando, para não haver
 dúvida sobre o que está no ar.
 
+**Atualizar passando pelas migrações 0009–0012 (versão de segurança).** Elas
+mudam as chaves únicas em que o código grava, então, nesta atualização:
+
+1. **Pare todas as réplicas antes de o `migrate` rodar.** Uma réplica antiga
+   ainda de pé depois de 0009/0012 grava com `ON CONFLICT` em chaves que não
+   existem mais e falha com `42P10` — toda mensagem recebida e todo envio que
+   ela tratar se perde até ela ser substituída. Atualização rolante não vale
+   aqui.
+2. **Reserve janela de manutenção em bancos grandes.** A 0009 cria dois
+   índices únicos e um comum em `messages` e preenche `from_jid`; a 0010
+   também atualiza `messages`. As duas travam a tabela enquanto rodam.
+3. **A 0010 não desfaz o que o bug antigo já fez.** Antes dela, uma cópia
+   reentregue podia trazer de volta o descritor de mídia de uma mensagem cujo
+   conteúdo a retenção apagou, sem prazo. A migração não distingue com
+   certeza essa linha de uma gravada com "guardar para sempre"
+   (`retention_days = -1`) e não mexe nelas. Para organizações com retenção
+   diferente de -1, linha com mídia, sem prazo e sem corpo só pode vir desse
+   bug — isto as limpa (uma org que trocou de -1 para retenção finita guarda
+   linhas antigas sem prazo legitimamente; exclua-a):
+
+```sql
+-- Rows the old purge erased (body gone, expiry cleared) whose media
+-- descriptor a redelivered copy brought back. Review the count first.
+SELECT count(*) FROM messages m JOIN orgs o ON o.id = m.org_id
+WHERE m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+
+UPDATE messages m SET media_ref = NULL, media_file_name = NULL,
+       content_purged_at = coalesce(m.content_purged_at, now())
+FROM orgs o
+WHERE o.id = m.org_id AND m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+```
+
 Com várias réplicas, atualize uma por vez. Enquanto uma reinicia, o lease das
 sessões dela expira em 15 s e outra assume — a janela é a mesma do failover.
 
