@@ -317,13 +317,15 @@ export interface SafeFetchOptions extends TargetCheckOptions {
    * Zero refuses any redirect.
    */
   maxRedirects?: number
-  /** Whole-request deadline, redirects included. */
+  /** Whole-request deadline, redirects and body included. Defaults to 60 s. */
   timeoutMs?: number
   /** Ceiling on the response body; the transfer stops when it is crossed. */
   maxBytes?: number
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
+/** Backstop for callers without their own deadline; it covers reading the body too. */
+const DEFAULT_DEADLINE_MS = 60_000
 
 /** What survives a hop to another origin: nothing that authenticates. */
 const CROSS_ORIGIN_HEADERS = new Set(['accept', 'content-type', 'user-agent'])
@@ -370,6 +372,23 @@ function pinnedRequest(
 
   return new Promise<Response>((resolve, reject) => {
     let connected = false
+    let settled = false
+    const settle = (outcome: () => void) => {
+      if (settled) return
+      settled = true
+      outcome()
+    }
+    /*
+     * Every way this can end goes through here, and every one of them leaves
+     * the socket destroyed: whatever the other side answers — a status no
+     * Response accepts, an upgrade, silence — is the other side's problem,
+     * never an exception in this process or a promise left hanging.
+     */
+    const fail = (error: unknown) => {
+      settle(() => reject(connected ? error : new ConnectFailure(error)))
+      request.destroy()
+    }
+
     const request = transport.request(
       {
         protocol: url.protocol,
@@ -379,51 +398,88 @@ function pinnedRequest(
         path: `${url.pathname}${url.search}`,
         method: init.method,
         headers,
-        signal: init.signal,
         agent: false,
         ...(url.protocol === 'https:' && !isIP(hostname) ? { servername: hostname } : {}),
       },
       (response) => {
-        const status = response.statusCode ?? 502
-        const responseHeaders = new Headers()
-        for (const [name, value] of Object.entries(response.headers)) {
-          if (Array.isArray(value)) for (const v of value) responseHeaders.append(name, v)
-          else if (value !== undefined) responseHeaders.set(name, value)
-        }
+        try {
+          const status = response.statusCode ?? 0
+          // `new Response` throws outside 200-599, and 1xx is never a final answer.
+          if (!Number.isInteger(status) || status < 200 || status > 599) {
+            response.destroy()
+            fail(new Error(`The destination answered with an invalid HTTP status (${status}).`))
+            return
+          }
+          const responseHeaders = new Headers()
+          for (const [name, value] of Object.entries(response.headers)) {
+            if (Array.isArray(value)) for (const v of value) responseHeaders.append(name, v)
+            else if (value !== undefined) responseHeaders.set(name, value)
+          }
 
-        if (NULL_BODY.has(status) || init.method === 'HEAD') {
-          response.resume()
-          resolve(new Response(null, { status, headers: responseHeaders }))
-          return
-        }
+          if (NULL_BODY.has(status) || init.method === 'HEAD') {
+            response.resume()
+            settle(() => resolve(new Response(null, { status, headers: responseHeaders })))
+            return
+          }
 
-        let total = 0
-        const capped = new Transform({
-          transform(chunk: Buffer, _encoding, done) {
-            total += chunk.length
-            if (maxBytes !== undefined && total > maxBytes) {
-              done(new Error(`The response is larger than the ${maxBytes}-byte limit.`))
-              response.destroy()
-              return
-            }
-            done(null, chunk)
-          },
-        })
-        response.on('error', (error) => capped.destroy(error))
-        response.pipe(capped)
-        resolve(new Response(toWebStream(capped, response), { status, headers: responseHeaders }))
+          let total = 0
+          const capped = new Transform({
+            transform(chunk: Buffer, _encoding, done) {
+              total += chunk.length
+              if (maxBytes !== undefined && total > maxBytes) {
+                done(new Error(`The response is larger than the ${maxBytes}-byte limit.`))
+                response.destroy()
+                return
+              }
+              done(null, chunk)
+            },
+          })
+          response.on('error', (error) => capped.destroy(error))
+          response.on('aborted', () => capped.destroy(new Error('The response was cut short.')))
+          response.pipe(capped)
+          const body = toWebStream(capped, response)
+          settle(() => resolve(new Response(body, { status, headers: responseHeaders })))
+        } catch (error) {
+          response.destroy()
+          fail(error)
+        }
       },
     )
 
+    // A 101 Upgrade never becomes a 'response': without this it hung forever.
+    request.on('upgrade', (_response, socket) => {
+      socket.destroy()
+      fail(new Error('The destination tried to switch protocols, which the gateway does not do.'))
+    })
     request.on('socket', (socket) => {
       socket.once('connect', () => {
         connected = true
         if (!samePeer(socket.remoteAddress, address)) {
-          request.destroy(new Error('The connection did not reach the address that was checked.'))
+          fail(new Error('The connection did not reach the address that was checked.'))
         }
       })
     })
-    request.on('error', (error) => reject(connected ? error : new ConnectFailure(error)))
+    request.on('error', fail)
+    // Closed with no answer at all: an error, not a promise that never settles.
+    request.on('close', () => fail(new Error('The connection closed without an answer.')))
+
+    /*
+     * The deadline covers everything — connecting, waiting, and reading the
+     * body. Aborting destroys the socket even after the answer arrived, which
+     * errors the body stream instead of leaving it open.
+     */
+    const onAbort = () => {
+      const reason = init.signal.reason ?? new Error('The request was aborted.')
+      fail(reason)
+      request.destroy(reason instanceof Error ? reason : undefined)
+    }
+    if (init.signal.aborted) {
+      onAbort()
+      return
+    }
+    // Kept until the signal itself goes away: the body may still be streaming.
+    init.signal.addEventListener('abort', onAbort, { once: true })
+
     if (init.body !== undefined) request.write(init.body)
     request.end()
   })
@@ -509,7 +565,8 @@ export async function safeFetch(
   options: SafeFetchOptions = {},
 ): Promise<Response> {
   const maxRedirects = options.maxRedirects ?? 3
-  const signals = [init.signal, options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : null]
+  // Always a deadline, even when the caller forgot one: a destination that never answers ends here.
+  const signals = [init.signal, AbortSignal.timeout(options.timeoutMs ?? DEFAULT_DEADLINE_MS)]
   const signal = AbortSignal.any(signals.filter((s): s is AbortSignal => Boolean(s)))
 
   let target = await checkTarget(String(raw), options)

@@ -183,6 +183,8 @@ export class WebhookDispatcher {
       )
 
       if (response.ok) {
+        // Read off and dropped: an unread body kept the socket open, one per delivery.
+        await discard(response)
         await this.markDelivered(delivery.id, response.status)
         this.deps.observeDelivery?.('delivered', elapsed())
         return

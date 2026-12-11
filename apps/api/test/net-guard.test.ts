@@ -621,3 +621,68 @@ describe('cancelling a response body', () => {
     }
   })
 })
+
+/**
+ * Whatever the destination answers is its problem, never this process's.
+ * A status `new Response` refuses (600, 999, 000, 101) used to throw inside
+ * the socket callback — an uncaught exception that killed the API — and a
+ * 101 Upgrade left the promise pending forever, past any timeout.
+ */
+describe('answers a Response cannot hold', () => {
+  let server: import('node:net').Server
+  let port = 0
+  let answer = ''
+
+  beforeAll(async () => {
+    const net = await import('node:net')
+    server = net.createServer((socket) => {
+      socket.on('error', () => {})
+      socket.once('data', () => {
+        socket.write(answer)
+        if (!answer.includes('Upgrade')) socket.end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = (server.address() as AddressInfo).port
+  })
+
+  afterAll(async () => {
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  const uncaught: unknown[] = []
+  const record = (error: unknown) => uncaught.push(error)
+
+  it.each([
+    ['600', 'HTTP/1.1 600 Nope\r\ncontent-length: 2\r\n\r\nno'],
+    ['999', 'HTTP/1.1 999 Nope\r\ncontent-length: 0\r\n\r\n'],
+    ['000', 'HTTP/1.1 000 Nope\r\ncontent-length: 0\r\n\r\n'],
+    ['101 without Upgrade', 'HTTP/1.1 101 Switching\r\n\r\n'],
+    [
+      '101 Upgrade',
+      'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+    ],
+  ])('status %s is an ordinary error, never a crash or a hang', async (_label, raw) => {
+    answer = raw
+    process.on('uncaughtException', record)
+    try {
+      const started = Date.now()
+      await expect(
+        safeFetch(
+          `http://odd.test:${port}/`,
+          { method: 'POST', body: '{}' },
+          {
+            allowPrivate: true,
+            resolve: async () => ['127.0.0.1'],
+            timeoutMs: 1500,
+          },
+        ),
+      ).rejects.toThrow()
+      expect(Date.now() - started).toBeLessThan(3000)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(uncaught).toEqual([])
+    } finally {
+      process.off('uncaughtException', record)
+    }
+  })
+})

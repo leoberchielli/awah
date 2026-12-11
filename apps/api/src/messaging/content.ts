@@ -385,7 +385,11 @@ export async function resolveMedia(
         maxBytes: options.maxBytes,
       },
     )
-    if (!response.ok) throw new Error(`Downloading media.url answered HTTP ${response.status}.`)
+    if (!response.ok) {
+      // The body is dropped, not left holding the socket open.
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error(`Downloading media.url answered HTTP ${response.status}.`)
+    }
     const data = await readCapped(response, options.maxBytes)
     if (data.length === 0) throw new Error('media.url returned an empty file.')
 

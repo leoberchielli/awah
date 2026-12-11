@@ -1,0 +1,158 @@
+import { createServer as createHttpServer } from 'node:http'
+import { type AddressInfo, createServer as createTcpServer, type Server } from 'node:net'
+import { inArray, schema } from '@awah/db'
+import type { FastifyInstance } from 'fastify'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { buildApp } from '../../src/app'
+import { loadEnv } from '../../src/env'
+import { parseAllowlist } from '../../src/lib/net-guard'
+import { WebhookDispatcher } from '../../src/webhooks/dispatcher'
+import { type SeededOrg, seedOrg } from './helpers'
+
+const hasInfra = Boolean(process.env.DATABASE_URL && process.env.REDIS_URL)
+const quiet = { info: () => {}, warn: () => {}, error: () => {} }
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * A receiver is chosen by a tenant, so what it answers must never stop the
+ * dispatcher for everyone else, nor hold sockets the gateway never gets back.
+ */
+describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
+  let app: FastifyInstance
+  let org: SeededOrg
+
+  beforeAll(async () => {
+    app = await buildApp(loadEnv())
+    await app.ready()
+    org = await seedOrg(app.db)
+  })
+
+  afterAll(async () => {
+    await org?.cleanup()
+    await app?.close()
+  })
+
+  async function queue(url: string, count = 1) {
+    const [hook] = await app.db
+      .insert(schema.webhooks)
+      .values({ orgId: org.orgId, url, secret: 's'.repeat(32), events: ['*'] })
+      .returning({ id: schema.webhooks.id })
+    const rows = await app.db
+      .insert(schema.webhookDeliveries)
+      .values(
+        Array.from({ length: count }, () => ({
+          orgId: org.orgId,
+          webhookId: hook?.id as string,
+          eventType: 'session.status',
+          payload: {},
+        })),
+      )
+      .returning({ id: schema.webhookDeliveries.id })
+    return rows.map((r) => r.id)
+  }
+
+  async function statuses(ids: string[]) {
+    const rows = await app.db
+      .select({ status: schema.webhookDeliveries.status })
+      .from(schema.webhookDeliveries)
+      .where(inArray(schema.webhookDeliveries.id, ids))
+    return rows.map((r) => r.status)
+  }
+
+  function dispatcher(allowlist: string) {
+    return new WebhookDispatcher({
+      db: app.db,
+      encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
+      logger: quiet,
+      intervalMs: 20,
+      batchSize: 50,
+      requestTimeoutMs: 800,
+      maxAttempts: 3,
+      targets: { allowlist: parseAllowlist(allowlist) },
+      resolve: async () => ['127.0.0.1'],
+    })
+  }
+
+  /**
+   * A 101 Upgrade left the request pending past the timeout, which froze the
+   * dispatcher's cycle: every other tenant's delivery waited behind it.
+   */
+  it('a receiver that upgrades the connection does not freeze the others', async () => {
+    const hostile: Server = createTcpServer((socket) => {
+      socket.on('error', () => {})
+      socket.once('data', () =>
+        socket.write(
+          'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => hostile.listen(0, '127.0.0.1', resolve))
+    const hostilePort = (hostile.address() as AddressInfo).port
+
+    const honest = createHttpServer((_request, response) => response.end('ok'))
+    await new Promise<void>((resolve) => honest.listen(0, '127.0.0.1', resolve))
+    const honestPort = (honest.address() as AddressInfo).port
+
+    const stuck = await queue(`http://hostile.test:${hostilePort}/hook`)
+    const fine = await queue(`http://honest.test:${honestPort}/hook`)
+
+    const d = dispatcher(`hostile.test:${hostilePort},honest.test:${honestPort}`)
+    // The hostile delivery is claimed first, in the same cycle as the honest one.
+    d.start()
+    let done = false
+    for (let i = 0; i < 150 && !done; i++) {
+      await sleep(20)
+      done = (await statuses(fine)).every((s) => s === 'delivered')
+    }
+    // A second honest delivery queued after: it needs a later cycle to run.
+    const later = await queue(`http://honest.test:${honestPort}/later`)
+    for (let i = 0; i < 150; i++) {
+      await sleep(20)
+      if ((await statuses(later)).every((s) => s === 'delivered')) break
+    }
+    await d.stop()
+    hostile.close()
+    honest.closeAllConnections()
+    honest.close()
+
+    expect(await statuses(fine)).toEqual(['delivered'])
+    expect(await statuses(later)).toEqual(['delivered'])
+    expect((await statuses(stuck))[0]).not.toBe('delivering')
+  }, 20_000)
+
+  /** An unread 2xx body held its socket open: thirty deliveries, thirty sockets left behind. */
+  it('gives every socket back once the deliveries are done', async () => {
+    // Answers 200 and never finishes the body: only the client dropping it frees the socket.
+    const receiver = createHttpServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/plain' })
+      response.write('ok')
+    })
+    await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve))
+    const port = (receiver.address() as AddressInfo).port
+
+    const ids = await queue(`http://sink.test:${port}/hook`, 30)
+    const d = dispatcher(`sink.test:${port}`)
+    d.start()
+    for (let i = 0; i < 200; i++) {
+      await sleep(25)
+      if ((await statuses(ids)).every((s) => s === 'delivered')) break
+    }
+    await d.stop()
+    await sleep(300)
+
+    // Sockets this process still holds to the receiver, counted on the client side.
+    const handles = (
+      process as unknown as { _getActiveHandles: () => unknown[] }
+    )._getActiveHandles()
+    const open = handles.filter(
+      (h) =>
+        (h as { remotePort?: number }).remotePort === port &&
+        !(h as { destroyed?: boolean }).destroyed,
+    ).length
+    receiver.closeAllConnections()
+    receiver.close()
+
+    expect((await statuses(ids)).every((s) => s === 'delivered')).toBe(true)
+    expect(open).toBe(0)
+  }, 20_000)
+})
