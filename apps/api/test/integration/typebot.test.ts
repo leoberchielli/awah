@@ -55,7 +55,7 @@ describe.skipIf(!hasInfra)('Typebot flow', () => {
       encryptionKey,
       logger: { info: () => {}, warn: () => {}, error: () => {} },
       maxAttempts: 5,
-      allowPrivateTargets: false,
+      targets: {},
       typebotFactory: (config) =>
         new TypebotClient(config, { fetch: fetchImpl, resolve: publicDns }),
     })

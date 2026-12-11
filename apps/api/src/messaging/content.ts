@@ -2,7 +2,7 @@ import { and, type Database, eq, type MessageType, schema, sql } from '@awah/db'
 import { z } from 'zod'
 import type { MessageKeyRef, OutboundContent, OutboundMedia, QuotedRef } from '../engines/types'
 import { badRequest, notFound } from '../lib/errors'
-import { guardedFetch } from '../lib/net-guard'
+import { safeFetch } from '../lib/net-guard'
 
 /**
  * Media in a send request: a URL the gateway fetches, or the bytes in base64.
@@ -307,7 +307,6 @@ export function readStoredContent(payload: Record<string, unknown>): StoredConte
 
 export interface MediaFetchOptions {
   maxBytes: number
-  allowPrivate: boolean
   fetchImpl?: typeof fetch
   timeoutMs?: number
   /** Injected in tests. */
@@ -317,16 +316,14 @@ export interface MediaFetchOptions {
 /**
  * The policy for `media.url`, from the environment.
  *
- * Its own setting and not `ALLOW_PRIVATE_INTEGRATION_TARGETS`: that one is an
- * administrator's choice about where integrations deliver, while `media.url`
- * is sent by any operator key, fetched by the server and forwarded over
- * WhatsApp — a read proxy into the network if it inherited the opt-in.
+ * No private destination, ever — not even what `PRIVATE_TARGET_ALLOWLIST`
+ * opens for webhooks and integrations. `media.url` is sent by any operator
+ * key, fetched by the server and forwarded over WhatsApp: allowing an internal
+ * host here would turn every key that can send into a read proxy into the
+ * network. Files on an internal server go as base64.
  */
-export function mediaFetchPolicy(env: {
-  MEDIA_MAX_BYTES: number
-  MEDIA_URL_ALLOW_PRIVATE: boolean
-}): MediaFetchOptions {
-  return { maxBytes: env.MEDIA_MAX_BYTES, allowPrivate: env.MEDIA_URL_ALLOW_PRIVATE }
+export function mediaFetchPolicy(env: { MEDIA_MAX_BYTES: number }): MediaFetchOptions {
+  return { maxBytes: env.MEDIA_MAX_BYTES }
 }
 
 /** Reads a response body up to a ceiling, without trusting Content-Length. */
@@ -374,16 +371,18 @@ export async function resolveMedia(
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000)
   try {
-    const response = await guardedFetch(
+    const response = await safeFetch(
       input.url ?? '',
       { signal: controller.signal },
       {
-        allowPrivate: options.allowPrivate,
+        // Fixed, not configurable: public destinations only, no redirects.
+        allowPrivate: false,
+        allowlist: [],
         field: 'media.url',
-        optInSetting: 'MEDIA_URL_ALLOW_PRIVATE',
         fetchImpl: options.fetchImpl,
         resolve: options.resolve,
         maxRedirects: 0,
+        maxBytes: options.maxBytes,
       },
     )
     if (!response.ok) throw new Error(`Downloading media.url answered HTTP ${response.status}.`)

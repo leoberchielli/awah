@@ -78,8 +78,8 @@ describe('resolveMedia', () => {
     }) as unknown as typeof fetch
 
     const media = await resolveMedia(
-      { url: 'http://10.0.0.5/files/recibo.png' },
-      { maxBytes: 1024, allowPrivate: true, fetchImpl },
+      { url: 'https://files.example.com/files/recibo.png' },
+      { maxBytes: 1024, fetchImpl, resolve: async () => ['93.184.216.34'] },
     )
     expect(seenRedirect).toBe('manual')
     expect(media).toMatchObject({ mimeType: 'image/png', fileName: 'recibo.png' })
@@ -88,8 +88,8 @@ describe('resolveMedia', () => {
     const tooBig = (async () => new Response('x'.repeat(4096))) as unknown as typeof fetch
     await expect(
       resolveMedia(
-        { url: 'http://10.0.0.5/big' },
-        { maxBytes: 1024, allowPrivate: true, fetchImpl: tooBig },
+        { url: 'https://files.example.com/big' },
+        { maxBytes: 1024, fetchImpl: tooBig, resolve: async () => ['93.184.216.34'] },
       ),
     ).rejects.toThrow(/limit/)
   })
@@ -168,7 +168,7 @@ describe('safeFileName', () => {
  * `media.url` is something every operator key sends, and the server forwards
  * what it fetched over WhatsApp. One must not switch the other on.
  */
-describe('media.url has its own private-network policy', () => {
+describe('media.url only ever reaches public addresses', () => {
   const env = (extra: Record<string, string>) =>
     loadEnv({
       DATABASE_URL: 'postgres://x@localhost/x',
@@ -178,16 +178,24 @@ describe('media.url has its own private-network policy', () => {
       ...extra,
     })
 
-  it('stays closed when only the integrations are opened', async () => {
-    const policy = mediaFetchPolicy(env({ ALLOW_PRIVATE_INTEGRATION_TARGETS: 'true' }))
-    expect(policy.allowPrivate).toBe(false)
+  it('stays closed whatever opens the integrations', async () => {
+    const policy = mediaFetchPolicy(
+      env({ NODE_ENV: 'development', ALLOW_PRIVATE_INTEGRATION_TARGETS: 'true' }),
+    )
     await expect(resolveMedia({ url: 'http://10.0.0.5/recibo.png' }, policy)).rejects.toThrow(
-      'MEDIA_URL_ALLOW_PRIVATE=true',
+      'inside this server',
     )
   })
 
-  it('opens only with its own setting', () => {
-    expect(mediaFetchPolicy(env({ MEDIA_URL_ALLOW_PRIVATE: 'true' })).allowPrivate).toBe(true)
+  /** The allowlist names destinations for webhooks and integrations, never for media. */
+  it('refuses a host on the private allowlist', async () => {
+    const policy = mediaFetchPolicy(env({ PRIVATE_TARGET_ALLOWLIST: 'files.internal:80' }))
+    await expect(
+      resolveMedia(
+        { url: 'http://files.internal/recibo.png' },
+        { ...policy, resolve: async () => ['10.0.0.5'] },
+      ),
+    ).rejects.toThrow('inside this server')
   })
 
   it('refuses a redirect, even to a public address', async () => {
@@ -199,7 +207,7 @@ describe('media.url has its own private-network policy', () => {
     await expect(
       resolveMedia(
         { url: 'https://files.example.com/x.png' },
-        { maxBytes: 1024, allowPrivate: false, fetchImpl, resolve: async () => ['93.184.216.34'] },
+        { maxBytes: 1024, fetchImpl, resolve: async () => ['93.184.216.34'] },
       ),
     ).rejects.toThrow('does not follow')
   })

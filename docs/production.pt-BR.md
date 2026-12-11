@@ -40,6 +40,20 @@ próprio IP a cada requisição e nunca bate no rate limit.
 portas para facilitar desenvolvimento. Em produção, remova os blocos `ports` dos
 dois serviços.
 
+**Receptores internos nomeados com exatidão.** Webhooks e integrações só
+alcançam endereço público, conferido a cada requisição e com a conexão presa ao
+endereço conferido. Quando o receptor é interno — o sistema que você integra,
+na mesma rede Docker — nomeie-o como `host:porta` exato:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+Sem curinga, sem CIDR; o mesmo host em outra porta é recusado, e o `media.url`
+nunca alcança endereço privado, diga a lista o que disser (arquivo interno vai
+em base64). `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` abria todo endereço
+privado; em produção o boot recusa.
+
 **`ALLOW_OPEN_REGISTRATION` fechado depois do setup.** Ele vem ligado por
 padrão, e precisa vir: sem isso a tela de setup recusa a única organização que
 alguém poderia criar, e instância que nunca foi inicializada não tem convite

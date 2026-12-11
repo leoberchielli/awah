@@ -41,6 +41,20 @@ pick their own IP on every request and never hit the rate limit.
 ports to make development easier. In production, remove the `ports` blocks from
 both services.
 
+**Internal receivers named exactly.** Webhooks and integrations reach only
+public addresses, checked at every request and pinned to the address that was
+checked. When the receiver is internal — the system you integrate, on the same
+Docker network — name it as an exact `host:port`:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+No wildcards, no CIDR; the same host on another port is refused, and
+`media.url` never reaches private addresses whatever this says (send internal
+files as base64). `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` opened every private
+address; production refuses to boot with it.
+
 **`ALLOW_OPEN_REGISTRATION` shut once setup is done.** It is on by default, and
 it has to be: without it the setup screen refuses the only organization anyone
 could create, and an instance that has never been initialized has no invitation

@@ -53,22 +53,31 @@ o que é decisão consciente.
   fazem o servidor buscá-la: assinatura de webhook, os endereços base do
   Chatwoot e do Typebot, o conector HTTP — cujo botão de teste devolve o corpo
   da resposta na tela — e o `media.url` de um envio, cujos bytes saem de novo
-  pelo WhatsApp. Todos recusam destino que resolva para loopback, faixa privada,
-  link-local (inclusive `169.254.169.254`, onde os provedores guardam credencial
-  de instância), CGNAT, multicast ou qualquer IPv6 fora do unicast global — e
-  IPv4 escrito dentro de IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:7f00:1]`, 6to4,
-  NAT64) é julgado pelo IPv4 que carrega. A conferência roda em toda
-  requisição, não só quando a URL foi salva, e em cada salto de redirect: os
-  redirects são seguidos à mão, cada endereço novo conferido como o primeiro, e
-  um salto para outra origem descarta todo cabeçalho de credencial. O
-  `media.url` não segue redirect nenhum.
+  pelo WhatsApp. Todos, e também o webhook de bootstrap, passam por uma função
+  só (`safeFetch`) na hora de cada requisição, não só quando a URL foi salva.
+  Ela resolve o nome uma vez, recusa qualquer endereço de loopback, faixa
+  privada, link-local (inclusive `169.254.169.254` e `fd00:ec2::254`, onde os
+  provedores guardam credencial de instância), CGNAT, multicast ou IPv6 fora do
+  unicast global — IPv4 escrito dentro de IPv6 (`[::ffff:7f00:1]`,
+  `[::127.0.0.1]`, 6to4, NAT64) é julgado pelo IPv4 que carrega, e `0x7f.1`,
+  `2130706433` e `127.1` são loopback como `127.0.0.1` — e então **conecta no
+  endereço que julgou**, sem resolver o nome de novo, o que fecha o DNS
+  rebinding. Redirects são seguidos à mão, no máximo três, cada salto julgado
+  igual; um salto para outra origem descarta todo cabeçalho de credencial. A
+  resposta é lida até um teto de tamanho e um prazo. A recusa cita o host,
+  nunca o endereço resolvido, e o que o outro lado respondeu não fica no
+  `lastError` nem no registro de entregas de webhook.
 
-  `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` desliga a restrição para webhooks e
-  integrações numa instância que realmente conversa com um Chatwoot ou n8n
-  interno. Ela **não** abre o `media.url`: esse tem chave própria,
-  `MEDIA_URL_ALLOW_PRIVATE` (desligada por padrão), porque qualquer chave de
-  operador envia mídia, enquanto só um administrador configura integração. Não
-  ligue nenhuma das duas em nada que o público alcance.
+  **Destino privado é nomeado, não liberado.** Quando o receptor é mesmo
+  interno — o app do ICSIS ao lado do gateway, um Chatwoot na mesma rede Docker
+  — liste-o em `PRIVATE_TARGET_ALLOWLIST` como `host:porta` exato
+  (`PRIVATE_TARGET_ALLOWLIST=app:3000,chatwoot:3000`). Sem curinga, sem CIDR: um
+  endereço privado só passa quando o host da URL (sem diferenciar maiúsculas) e
+  a porta (explícita ou a padrão do esquema) casam com uma entrada. A lista vale
+  para webhooks, integrações e o webhook de bootstrap; **nunca** para o
+  `media.url`, que só alcança endereço público — arquivo em servidor interno vai
+  em base64. `ALLOW_PRIVATE_INTEGRATION_TARGETS=true`, que abria todo endereço
+  privado, virou atalho de desenvolvimento: em produção o boot recusa.
 
 ### O que não é protegido
 
@@ -99,14 +108,10 @@ o que é decisão consciente.
 - **Negação de serviço distribuída.** Há rate limit por chave e por IP, e teto de
   corpo. Isso segura abuso comum, não um ataque coordenado — para isso, ponha um
   proxy ou CDN na frente.
-- **DNS rebinding numa URL de saída.** A checagem resolve o nome e recusa
-  resposta privada, mas a conexão acontece um instante depois e pode cair em
-  outro lugar se o nome for de quem ataca e responder diferente a cada consulta.
-  Fechar isso exige prender o socket ao endereço já conferido, o que o `fetch`
-  da plataforma não expõe. Numa instância em que qualquer um cria webhook — uma
-  demo pública, por exemplo — a resposta é política de rede embaixo do processo,
-  não checagem dentro dele: a demo roda com as faixas privadas negadas no kernel
-  pelo systemd.
+- **O próprio destino da lista.** Pôr `app:3000` em `PRIVATE_TARGET_ALLOWLIST`
+  confia em quem responder ali: um admin que define a URL de um webhook ou do
+  conector HTTP alcança esse serviço, e o botão de teste mostra a resposta dele.
+  Liste só os receptores que o gateway deve chamar.
 
 ## Antes de expor uma instância
 
@@ -144,10 +149,10 @@ Lista mínima. As três primeiras o processo cobra sozinho; as outras não.
 7. **Feche o registro.** `POST /v1/auth/register` já fecha sozinho quando existe
    uma organização, mas confira que ela existe antes de abrir a porta.
 
-8. **Deixe `ALLOW_PRIVATE_INTEGRATION_TARGETS` e `MEDIA_URL_ALLOW_PRIVATE`
-   desligadas.** Ligadas elas não vêm, e assim devem ficar onde gente não
-   confiável cria webhook, integração ou envio: a URL que essa pessoa escolhe é
-   uma requisição que o seu servidor faz, de dentro da sua rede.
+8. **Nomeie os destinos internos, não abra a rede.** Em produção o boot recusa
+   `ALLOW_PRIVATE_INTEGRATION_TARGETS=true`. Um receptor interno entra em
+   `PRIVATE_TARGET_ALLOWLIST` como `host:porta` exato, e nada mais privado é
+   alcançável.
 
 ## Divulgação
 

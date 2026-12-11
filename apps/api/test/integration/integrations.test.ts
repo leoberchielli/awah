@@ -60,7 +60,7 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
       encryptionKey,
       logger: { info: () => {}, warn: () => {}, error: () => {} },
       maxAttempts: 5,
-      allowPrivateTargets: false,
+      targets: {},
       chatwootFactory: (config) =>
         new ChatwootClient(config, { fetch: fetchImpl, resolve: publicDns }),
     })

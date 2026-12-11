@@ -1,4 +1,5 @@
 import type { Database } from '@awah/db'
+import type { TargetPolicy } from '../lib/net-guard'
 import { OutboxRepository } from '../repos/outbox'
 import { ChatwootClient, ChatwootError } from './chatwoot/client'
 import {
@@ -36,14 +37,15 @@ export interface IntegrationDispatcherDeps {
   logger: DispatcherLogger
   maxAttempts: number
   /**
-   * `ALLOW_PRIVATE_INTEGRATION_TARGETS`, applied at every delivery.
+   * Where integrations may deliver (`PRIVATE_TARGET_ALLOWLIST`), applied at
+   * every delivery.
    *
    * The address was checked when the integration was saved, but a name that
    * resolved to a public address then can resolve to 127.0.0.1 now, and rows
    * saved before the check existed are still in the table. Webhook delivery
    * re-checks for the same reason.
    */
-  allowPrivateTargets: boolean
+  targets: TargetPolicy
   /** Injectable for tests. */
   chatwootFactory?: (config: ChatwootConfig) => ChatwootClient
   typebotFactory?: (config: TypebotConfig) => TypebotClient
@@ -294,24 +296,15 @@ export class IntegrationDispatcher {
   }
 
   private createChatwoot(config: ChatwootConfig): ChatwootClient {
-    return (
-      this.deps.chatwootFactory?.(config) ??
-      new ChatwootClient(config, { allowPrivate: this.deps.allowPrivateTargets })
-    )
+    return this.deps.chatwootFactory?.(config) ?? new ChatwootClient(config, this.deps.targets)
   }
 
   private createTypebot(config: TypebotConfig): TypebotClient {
-    return (
-      this.deps.typebotFactory?.(config) ??
-      new TypebotClient(config, { allowPrivate: this.deps.allowPrivateTargets })
-    )
+    return this.deps.typebotFactory?.(config) ?? new TypebotClient(config, this.deps.targets)
   }
 
   private createHttp(config: HttpConfig): HttpConnector {
-    return (
-      this.deps.httpFactory?.(config) ??
-      new HttpConnector(config, { allowPrivate: this.deps.allowPrivateTargets })
-    )
+    return this.deps.httpFactory?.(config) ?? new HttpConnector(config, this.deps.targets)
   }
 }
 

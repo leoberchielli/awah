@@ -1,6 +1,7 @@
 import { hostname } from 'node:os'
 import { z } from 'zod'
 import { parseApiKey } from './auth/api-key'
+import { parseAllowlist } from './lib/net-guard'
 
 /** Accepts the usual spellings of a boolean in an environment variable. */
 const boolish = z
@@ -249,15 +250,30 @@ const envSchema = z.object({
   SIMULATOR_ENABLED: boolish.default(false),
 
   /**
-   * Lets webhooks and integrations point at private addresses.
-   *
-   * Off by default. A URL the user chooses is a URL the *server* fetches, and
-   * without this restriction the HTTP connector's test button is a proxy into
-   * loopback, the LAN and cloud metadata — with the response body shown on
-   * screen. Turn it on when the destination genuinely is internal: a Chatwoot
-   * on the same Docker network, an n8n on the LAN.
+   * Every private address open to webhooks and integrations. A development
+   * shortcut only: production refuses to boot with it on, and an internal
+   * destination is named in PRIVATE_TARGET_ALLOWLIST instead.
    */
   ALLOW_PRIVATE_INTEGRATION_TARGETS: boolish.default(false),
+
+  /**
+   * The internal destinations webhooks and integrations may reach, as exact
+   * `host:port` pairs separated by commas — `app:3000,n8n:5678`. No
+   * wildcards, no CIDR: a private address is accepted only when the URL's
+   * host and port (explicit, or the scheme's default) match an entry exactly.
+   * Never applies to `media.url`, which only ever reaches public addresses.
+   */
+  PRIVATE_TARGET_ALLOWLIST: z
+    .string()
+    .default('')
+    .transform((raw, ctx) => {
+      try {
+        return parseAllowlist(raw)
+      } catch (error) {
+        ctx.addIssue({ code: 'custom', message: (error as Error).message })
+        return z.NEVER
+      }
+    }),
 
   /**
    * Key that seals what the replicas exchange through Redis (commands,
@@ -266,18 +282,6 @@ const envSchema = z.object({
    * rotate the bus key on its own.
    */
   CLUSTER_SECRET: optional(z.string().min(32, 'use at least 32 characters')),
-
-  /**
-   * Lets `media.url` in a send point at private addresses.
-   *
-   * A separate switch on purpose. The one above is an administrator's choice
-   * about where integrations deliver; `media.url` is something any operator key
-   * sends, and the server fetches it and forwards the bytes over WhatsApp — a
-   * read proxy into the network. Opening internal webhooks must not hand that
-   * to every operator. Off by default; turn it on only when the files really
-   * live on an internal server and every key that can send is trusted with it.
-   */
-  MEDIA_URL_ALLOW_PRIVATE: boolish.default(false),
 
   // ---- declarative provisioning ----
   /**
@@ -465,6 +469,17 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
         'Everyone who opens a demo signs in as owner, and the HTTP connector',
         'shows the body of whatever it fetches. Together those two turn the',
         'instance into a proxy into its own network.',
+      ].join('\n'),
+    )
+  }
+
+  if (env.NODE_ENV === 'production' && env.ALLOW_PRIVATE_INTEGRATION_TARGETS) {
+    throw new Error(
+      [
+        'ALLOW_PRIVATE_INTEGRATION_TARGETS=true is not accepted in production.',
+        'It opened every private address — loopback, the LAN, cloud metadata — to',
+        'every webhook and integration URL. Name the internal destinations instead,',
+        'as exact host:port pairs: PRIVATE_TARGET_ALLOWLIST=app:3000,n8n:5678.',
       ].join('\n'),
     )
   }

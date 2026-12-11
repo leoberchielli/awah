@@ -677,6 +677,20 @@ os **bytes crus** do corpo, não sobre o JSON reserializado: reserializar produz
 bytes parecidos, não idênticos, e o HMAC falharia de forma intermitente e
 inexplicável.
 
+### Para onde o gateway entrega
+
+URLs de webhook, endereços de integração e `media.url` só alcançam **endereço
+público**, conferido a cada requisição e com a conexão presa ao endereço
+conferido (sem DNS rebinding, redirect conferido salto a salto). Um receptor
+interno é nomeado como `host:porta` exato:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+O `media.url` nunca alcança endereço privado, com lista ou sem. Detalhes em
+[SECURITY.pt-BR.md](SECURITY.pt-BR.md).
+
 ## Integrações
 
 O AWAH não tem caixa de entrada nem construtor de fluxo, e isso é decisão, não

@@ -1,4 +1,4 @@
-import { guardedFetch, type OutboundOptions } from '../../lib/net-guard'
+import { type OutboundOptions, safeFetch } from '../../lib/net-guard'
 import type { TypebotConfig } from '../config'
 
 export class TypebotError extends Error {
@@ -79,7 +79,7 @@ export class TypebotClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const response = await guardedFetch(
+      const response = await safeFetch(
         `${this.config.baseUrl}/api/v1${path}`,
         {
           method: 'POST',
@@ -95,6 +95,8 @@ export class TypebotClient {
         {
           fetchImpl: this.options.fetch,
           allowPrivate: this.options.allowPrivate,
+          allowlist: this.options.allowlist,
+          maxBytes: 1024 * 1024,
           resolve: this.options.resolve,
           field: 'Typebot address',
         },
@@ -104,8 +106,11 @@ export class TypebotClient {
       const parsed = text ? safeJson(text) : null
 
       if (!response.ok) {
-        const detail = (parsed as { message?: string })?.message ?? text.slice(0, 200)
-        throw new TypebotError(response.status, `Typebot responded ${response.status}: ${detail}`)
+        /*
+         * Status only. The body of the other side's answer may be an internal
+         * page, and this message ends up in lastError, which viewers read.
+         */
+        throw new TypebotError(response.status, `Typebot responded ${response.status}.`)
       }
 
       return parsed as T

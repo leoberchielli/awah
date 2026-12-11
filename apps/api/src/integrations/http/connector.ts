@@ -1,4 +1,4 @@
-import { guardedFetch, type OutboundOptions } from '../../lib/net-guard'
+import { type OutboundOptions, safeFetch } from '../../lib/net-guard'
 import { sign } from '../../webhooks/signature'
 import type { HttpConfig } from '../config'
 
@@ -74,7 +74,7 @@ export class HttpConnector {
     const startedAt = Date.now()
 
     try {
-      const response = await guardedFetch(
+      const response = await safeFetch(
         this.config.url,
         {
           method: 'POST',
@@ -103,6 +103,8 @@ export class HttpConnector {
         {
           fetchImpl: this.options.fetch,
           allowPrivate: this.options.allowPrivate,
+          allowlist: this.options.allowlist,
+          maxBytes: 1024 * 1024,
           resolve: this.options.resolve,
         },
       )
@@ -113,7 +115,8 @@ export class HttpConnector {
       if (!response.ok) {
         throw new HttpConnectorError(
           response.status,
-          `The platform responded ${response.status}: ${text.slice(0, 200)}`,
+          // Status only: this becomes lastError, which viewers read.
+          `The platform responded ${response.status}.`,
         )
       }
 

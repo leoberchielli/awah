@@ -135,3 +135,29 @@ describe('environment validation', () => {
     )
   })
 })
+
+describe('private destinations', () => {
+  /**
+   * The flag opened every private address — loopback, the LAN, cloud
+   * metadata — to every webhook and integration URL. Production names its
+   * internal destinations instead.
+   */
+  it('production refuses ALLOW_PRIVATE_INTEGRATION_TARGETS and points at the allowlist', () => {
+    expect(() =>
+      loadEnv({ ...valid, NODE_ENV: 'production', ALLOW_PRIVATE_INTEGRATION_TARGETS: 'true' }),
+    ).toThrow('PRIVATE_TARGET_ALLOWLIST')
+  })
+
+  it('keeps it as a development shortcut', () => {
+    expect(loadEnv({ ...valid, ALLOW_PRIVATE_INTEGRATION_TARGETS: 'true' })).toBeTruthy()
+  })
+
+  it('reads the allowlist as exact host:port pairs and refuses anything wider', () => {
+    expect(
+      loadEnv({ ...valid, NODE_ENV: 'production', PRIVATE_TARGET_ALLOWLIST: 'app:3000' })
+        .PRIVATE_TARGET_ALLOWLIST,
+    ).toEqual([{ host: 'app', port: 3000 }])
+    expect(() => loadEnv({ ...valid, PRIVATE_TARGET_ALLOWLIST: '*:3000' })).toThrow()
+    expect(() => loadEnv({ ...valid, PRIVATE_TARGET_ALLOWLIST: '10.0.0.0/8' })).toThrow()
+  })
+})

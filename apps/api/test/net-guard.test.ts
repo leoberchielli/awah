@@ -1,5 +1,12 @@
-import { describe, expect, it } from 'vitest'
-import { assertPublicTarget, guardedFetch, isPrivateAddress } from '../src/lib/net-guard'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  assertPublicTarget,
+  isPrivateAddress,
+  parseAllowlist,
+  safeFetch,
+} from '../src/lib/net-guard'
 
 /** A resolver that answers whatever the test says, so no DNS is involved. */
 const resolving = (...addresses: string[]) => ({
@@ -103,7 +110,10 @@ describe('URLs the gateway agrees to fetch', () => {
 
   it('lets an instance opt back in on purpose', async () => {
     await expect(
-      assertPublicTarget('http://chatwoot:3000/', { allowPrivate: true }),
+      assertPublicTarget('http://chatwoot:3000/', {
+        allowPrivate: true,
+        ...resolving('172.18.0.4'),
+      }),
     ).resolves.toBeInstanceOf(URL)
   })
 })
@@ -156,14 +166,14 @@ describe('IPv4 wearing an IPv6 hat, whatever the spelling', () => {
     ).rejects.toThrow('inside this server')
   })
 
-  it('names the setting that opts back in', async () => {
-    await expect(
-      assertPublicTarget('http://10.0.0.1/', { optInSetting: 'MEDIA_URL_ALLOW_PRIVATE' }),
-    ).rejects.toThrow('MEDIA_URL_ALLOW_PRIVATE=true')
+  it('points at the allowlist, and never names the address a name resolved to', async () => {
+    const refused = assertPublicTarget('https://sneaky.example.com/', resolving('10.9.8.7'))
+    await expect(refused).rejects.toThrow('PRIVATE_TARGET_ALLOWLIST')
+    await expect(refused).rejects.not.toThrow('10.9.8.7')
   })
 })
 
-describe('guardedFetch: redirects are checked like the first address', () => {
+describe('safeFetch: redirects are checked like the first address', () => {
   const publicDns = { resolve: async () => ['93.184.216.34'] }
 
   /** A fake network: each URL answers what the map says, and every call is recorded. */
@@ -184,7 +194,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
 
   it('never asks the fetch to follow on its own', async () => {
     const { calls, fetchImpl } = network({ 'https://a.example.com/': () => new Response('ok') })
-    await guardedFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl })
+    await safeFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl })
     expect(calls[0]?.init.redirect).toBe('manual')
   })
 
@@ -195,7 +205,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
     })
 
     await expect(
-      guardedFetch(
+      safeFetch(
         'https://a.example.com/',
         { method: 'POST', body: '{}' },
         {
@@ -212,7 +222,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
       'https://a.example.com/': redirect('http://[::ffff:a9fe:a9fe]/latest/meta-data/'),
     })
     await expect(
-      guardedFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl }),
+      safeFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl }),
     ).rejects.toThrow('inside this server')
     expect(calls).toHaveLength(1)
   })
@@ -222,7 +232,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
       'https://a.example.com/start': redirect('/next', 303),
       'https://a.example.com/next': () => new Response('done'),
     })
-    const response = await guardedFetch(
+    const response = await safeFetch(
       'https://a.example.com/start',
       { method: 'POST', body: '{"x":1}', headers: { 'content-type': 'application/json' } },
       { ...publicDns, fetchImpl },
@@ -237,7 +247,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
       'https://a.example.com/start': redirect('https://a.example.com/moved', 307),
       'https://a.example.com/moved': () => new Response('ok'),
     })
-    await guardedFetch(
+    await safeFetch(
       'https://a.example.com/start',
       { method: 'POST', body: 'payload' },
       { ...publicDns, fetchImpl },
@@ -250,7 +260,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
       'https://chat.example.com/api': redirect('https://other.example.net/steal', 307),
       'https://other.example.net/steal': () => new Response('ok'),
     })
-    await guardedFetch(
+    await safeFetch(
       'https://chat.example.com/api',
       {
         method: 'POST',
@@ -266,7 +276,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
   it('refuses any redirect when told to', async () => {
     const { fetchImpl } = network({ 'https://a.example.com/': redirect('https://b.example.com/') })
     await expect(
-      guardedFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl, maxRedirects: 0 }),
+      safeFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl, maxRedirects: 0 }),
     ).rejects.toThrow('does not follow')
   })
 
@@ -275,7 +285,7 @@ describe('guardedFetch: redirects are checked like the first address', () => {
       'https://a.example.com/': redirect('https://a.example.com/'),
     })
     await expect(
-      guardedFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl }),
+      safeFetch('https://a.example.com/', {}, { ...publicDns, fetchImpl }),
     ).rejects.toThrow('more than 3')
   })
 
@@ -284,7 +294,168 @@ describe('guardedFetch: redirects are checked like the first address', () => {
       'http://chatwoot:3000/': redirect('file:///etc/passwd'),
     })
     await expect(
-      guardedFetch('http://chatwoot:3000/', {}, { allowPrivate: true, fetchImpl }),
+      safeFetch(
+        'http://chatwoot:3000/',
+        {},
+        { allowPrivate: true, fetchImpl, ...resolving('172.18.0.4') },
+      ),
     ).rejects.toThrow('http or https')
+  })
+})
+
+/** The other spellings of loopback and metadata a URL parser accepts. */
+describe('every spelling of an internal address', () => {
+  it.each([
+    'http://[::ffff:127.0.0.1]/',
+    'http://[::ffff:7f00:1]/',
+    'http://[0:0:0:0:0:ffff:7f00:1]/',
+    'http://[::127.0.0.1]/',
+    'http://[64:ff9b::7f00:1]/',
+    'http://0x7f.1/',
+    'http://2130706433/',
+    'http://127.1/',
+    'http://[fe80::1%25eth0]/',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[fd00:ec2::254]/latest/meta-data/',
+  ])('refuses %s', async (url) => {
+    await expect(assertPublicTarget(url)).rejects.toThrow()
+  })
+})
+
+describe('PRIVATE_TARGET_ALLOWLIST', () => {
+  const allowlist = parseAllowlist('app:3000, Chatwoot.internal:443 ,[fd00::7]:8080')
+  const internal = (...addresses: string[]) => ({ allowlist, resolve: async () => addresses })
+
+  it('parses exact host:port pairs only', () => {
+    expect(allowlist).toEqual([
+      { host: 'app', port: 3000 },
+      { host: 'chatwoot.internal', port: 443 },
+      { host: 'fd00::7', port: 8080 },
+    ])
+    for (const bad of ['app', '*.internal:80', '10.0.0.0/8:80', 'app:0', 'app:99999']) {
+      expect(() => parseAllowlist(bad), bad).toThrow('PRIVATE_TARGET_ALLOWLIST')
+    }
+  })
+
+  it('lets an exact host and port reach a private address', async () => {
+    await expect(
+      assertPublicTarget('http://app:3000/webhook', internal('172.18.0.5')),
+    ).resolves.toBeInstanceOf(URL)
+    // The scheme's default port counts, and the host is case-insensitive.
+    await expect(
+      assertPublicTarget('https://CHATWOOT.internal/api', internal('10.0.0.9')),
+    ).resolves.toBeInstanceOf(URL)
+    await expect(
+      assertPublicTarget('http://[fd00::7]:8080/', { allowlist }),
+    ).resolves.toBeInstanceOf(URL)
+  })
+
+  it('refuses the same host on another port', async () => {
+    await expect(assertPublicTarget('http://app:3001/', internal('172.18.0.5'))).rejects.toThrow(
+      'inside this server',
+    )
+    await expect(assertPublicTarget('http://app/', internal('172.18.0.5'))).rejects.toThrow(
+      'inside this server',
+    )
+  })
+
+  it('refuses another host on the same port', async () => {
+    await expect(assertPublicTarget('http://redis:3000/', internal('172.18.0.6'))).rejects.toThrow(
+      'inside this server',
+    )
+  })
+})
+
+/**
+ * The real connection, against a local server. These prove the socket goes to
+ * the address that was judged, not to whatever the name resolves to next.
+ */
+describe('safeFetch connects to the address it checked', () => {
+  let server: Server
+  let port = 0
+  let hits = 0
+
+  beforeAll(async () => {
+    server = createServer((request, response) => {
+      hits++
+      if (request.url === '/go-inward') {
+        response.writeHead(302, { location: `http://127.0.0.1:${port}/secret` }).end()
+        return
+      }
+      response.end('ok from the pinned address')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = (server.address() as AddressInfo).port
+  })
+
+  afterAll(async () => {
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  it('resolves once and never asks again at connect time', async () => {
+    let lookups = 0
+    // First answer: an allowlisted private address. Any second answer would be elsewhere.
+    const resolve = async () => (++lookups === 1 ? ['127.0.0.1'] : ['10.255.255.1'])
+    const response = await safeFetch(
+      `http://pinned.test:${port}/`,
+      {},
+      { allowlist: parseAllowlist(`pinned.test:${port}`), resolve },
+    )
+    expect(await response.text()).toBe('ok from the pinned address')
+    expect(lookups).toBe(1)
+  })
+
+  it('a name that turns private between check and connection never connects', async () => {
+    const before = hits
+    const resolve = async () => ['127.0.0.1']
+    await expect(safeFetch(`http://rebind.test:${port}/`, {}, { resolve })).rejects.toThrow(
+      'inside this server',
+    )
+    expect(hits).toBe(before)
+  })
+
+  it('a redirect to an internal address is refused before it is requested', async () => {
+    const allowlist = parseAllowlist(`entry.test:${port}`)
+    const before = hits
+    await expect(
+      safeFetch(
+        `http://entry.test:${port}/go-inward`,
+        {},
+        {
+          allowlist,
+          resolve: async () => ['127.0.0.1'],
+        },
+      ),
+    ).rejects.toThrow('inside this server')
+    // Only the first request reached the server; /secret was never asked for.
+    expect(hits).toBe(before + 1)
+  })
+
+  it('stops reading at the byte ceiling', async () => {
+    const response = await safeFetch(
+      `http://pinned.test:${port}/`,
+      {},
+      {
+        allowlist: parseAllowlist(`pinned.test:${port}`),
+        resolve: async () => ['127.0.0.1'],
+        maxBytes: 4,
+      },
+    )
+    await expect(response.text()).rejects.toThrow()
+  })
+})
+
+describe('what a failed connection says', () => {
+  it('names the host and the error code, never the resolved address', async () => {
+    const failure = safeFetch(
+      'http://down.test:1/',
+      {},
+      {
+        allowlist: parseAllowlist('down.test:1'),
+        resolve: async () => ['127.0.0.1'],
+      },
+    )
+    await expect(failure).rejects.toThrow('down.test')
+    await expect(failure).rejects.not.toThrow('127.0.0.1')
   })
 })

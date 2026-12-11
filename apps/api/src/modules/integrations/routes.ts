@@ -24,7 +24,7 @@ import { findLinkByExternal } from '../../integrations/links'
 import { deriveFromLink, TypebotClient } from '../../integrations/typebot/client'
 import { randomToken, safeEqual } from '../../lib/crypto'
 import { badRequest, forbidden, notFound } from '../../lib/errors'
-import { assertPublicTarget } from '../../lib/net-guard'
+import { assertPublicTarget, type TargetPolicy, targetPolicy } from '../../lib/net-guard'
 import { OutboxRepository } from '../../repos/outbox'
 import { SessionRepository } from '../../repos/sessions'
 
@@ -44,7 +44,7 @@ export async function integrationRoutes(app: FastifyInstance) {
 
   const base = () => app.env.PUBLIC_URL ?? `http://localhost:${app.env.PORT}`
   /** Every client built here checks its destination on each request and redirect. */
-  const outbound = { allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS }
+  const outbound = targetPolicy(app.env)
 
   /**
    * Validate before writing.
@@ -230,10 +230,7 @@ export async function integrationRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const { baseUrl, apiAccessToken, accountId } = request.body
-      await assertPublicTarget(baseUrl, {
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-        field: 'Chatwoot address',
-      })
+      await assertPublicTarget(baseUrl, { ...outbound, field: 'Chatwoot address' })
 
       const client = new ChatwootClient(
         {
@@ -316,9 +313,7 @@ export async function integrationRoutes(app: FastifyInstance) {
        * of whatever it fetched. Before the check it read the LAN router's home
        * page on the public demo.
        */
-      await assertPublicTarget(config.url, {
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-      })
+      await assertPublicTarget(config.url, outbound)
 
       try {
         const result = await new HttpConnector(config, outbound).send(TEST_EVENT)
@@ -439,7 +434,7 @@ export async function integrationRoutes(app: FastifyInstance) {
        * Checked after parsing, so the URL being validated is the normalized one
        * — the same string the dispatcher will fetch, not what arrived.
        */
-      await assertTargets(kind, config, app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS)
+      await assertTargets(kind, config, outbound)
       const { detail } = await verify(kind, config)
 
       const integration = await saveIntegration(app.db, encryptionKey, {
@@ -625,18 +620,18 @@ async function processar(
 async function assertTargets(
   kind: IntegrationKind,
   config: unknown,
-  allowPrivate: boolean,
+  policy: TargetPolicy,
 ): Promise<void> {
   const values = config as { baseUrl?: unknown; url?: unknown }
 
   if (kind === 'http' && typeof values.url === 'string') {
-    await assertPublicTarget(values.url, { allowPrivate })
+    await assertPublicTarget(values.url, policy)
     return
   }
 
   if (typeof values.baseUrl === 'string') {
     await assertPublicTarget(values.baseUrl, {
-      allowPrivate,
+      ...policy,
       field: kind === 'chatwoot' ? 'Chatwoot address' : 'Typebot address',
     })
   }

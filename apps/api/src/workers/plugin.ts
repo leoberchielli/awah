@@ -4,6 +4,7 @@ import fp from 'fastify-plugin'
 import { DEMO_WEBHOOK_PATH } from '../demo/seed'
 import type { Env } from '../env'
 import { IntegrationDispatcher } from '../integrations/dispatcher'
+import { targetPolicy } from '../lib/net-guard'
 import { bodyOf, mediaFetchPolicy, readStoredContent } from '../messaging/content'
 import { OutboxDispatcher } from '../messaging/dispatcher'
 import { inboundColumns, messageReceivedPayload } from '../messaging/inbound'
@@ -54,9 +55,15 @@ export const workersPlugin = fp(
       encryptionKey,
       logger: app.log,
       maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
-      allowPrivateTargets: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
+      targets: targetPolicy(app.env),
     })
     app.decorate('integrations', integrations)
+
+    if (app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS) {
+      app.log.warn(
+        'ALLOW_PRIVATE_INTEGRATION_TARGETS is on: webhooks and integrations may reach any private address. Development only — production refuses it; use PRIVATE_TARGET_ALLOWLIST.',
+      )
+    }
 
     if (!app.env.RISK_ENGINE_ENABLED) {
       app.log.warn(
@@ -297,7 +304,7 @@ export const workersPlugin = fp(
       batchSize: app.env.WEBHOOK_BATCH_SIZE,
       requestTimeoutMs: app.env.WEBHOOK_TIMEOUT_MS,
       maxAttempts: app.env.WEBHOOK_MAX_ATTEMPTS,
-      allowPrivateTargets: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
+      targets: targetPolicy(app.env),
       allowTargets: app.env.DEMO_MODE ? [demoSinkUrl(app.env)] : [],
       observeDelivery: (outcome, seconds) => {
         app.metrics.webhookDeliveries.inc({ outcome })

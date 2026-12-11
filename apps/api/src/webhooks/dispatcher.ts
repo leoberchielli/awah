@@ -1,7 +1,7 @@
 import { type Database, sql } from '@awah/db'
 import { exponentialBackoff } from '../lib/backoff'
 import { AppError } from '../lib/errors'
-import { guardedFetch } from '../lib/net-guard'
+import { safeFetch, type TargetPolicy } from '../lib/net-guard'
 import type { ManagerLogger } from '../sessions/manager'
 import { SIGNATURE_HEADER, sign, TIMESTAMP_HEADER } from './signature'
 
@@ -21,14 +21,15 @@ export interface WebhookDispatcherDeps {
    */
   maxAttempts: number
   /**
-   * Whether a private address is an acceptable destination.
+   * Where deliveries may go: public addresses, plus the exact host:port pairs
+   * in PRIVATE_TARGET_ALLOWLIST.
    *
    * Checked again here, and not only when the subscription was created,
    * because a name that resolved to a public address then can resolve to
    * 127.0.0.1 now — and because rows written before this check existed are
    * still in the table.
    */
-  allowPrivateTargets: boolean
+  targets: TargetPolicy
   /**
    * Destinations that skip the check, matched exactly.
    *
@@ -149,15 +150,15 @@ export class WebhookDispatcher {
     const startedAt = Date.now()
     const elapsed = () => (Date.now() - startedAt) / 1000
 
-    const allowPrivate =
-      this.deps.allowPrivateTargets || Boolean(this.deps.allowTargets?.includes(delivery.url))
+    // The demo's own sink is this instance on loopback, matched exactly.
+    const ownSink = Boolean(this.deps.allowTargets?.includes(delivery.url))
 
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), this.deps.requestTimeoutMs)
 
     try {
       // Checked here, at every attempt and on every redirect hop.
-      const response = await guardedFetch(
+      const response = await safeFetch(
         delivery.url,
         {
           method: 'POST',
@@ -170,7 +171,12 @@ export class WebhookDispatcher {
           body,
           signal: controller.signal,
         },
-        { allowPrivate, resolve: this.deps.resolve },
+        {
+          ...this.deps.targets,
+          ...(ownSink ? { allowPrivate: true } : {}),
+          resolve: this.deps.resolve ?? this.deps.targets.resolve,
+          maxBytes: 64 * 1024,
+        },
       )
 
       if (response.ok) {
@@ -194,7 +200,12 @@ export class WebhookDispatcher {
         delivery,
         `HTTP ${response.status}`,
         response.status,
-        (await response.text().catch(() => '')).slice(0, 1000),
+        /*
+         * The receiver's answer is not kept: it can be an internal page, it can
+         * echo message content, and nothing needs it — the status says what
+         * went wrong.
+         */
+        await discard(response),
         permanent,
       )
       this.deps.observeDelivery?.(outcome, elapsed())
@@ -267,4 +278,10 @@ export class WebhookDispatcher {
 
     return exhausted ? 'dead' : 'retrying'
   }
+}
+
+/** Drops the receiver's answer; always null, which is what gets stored. */
+async function discard(response: Response): Promise<null> {
+  await response.body?.cancel().catch(() => undefined)
+  return null
 }

@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { eq, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -5,6 +7,7 @@ import { buildApp } from '../../src/app'
 import { loadEnv } from '../../src/env'
 import { httpConfigSchema, saveIntegration } from '../../src/integrations/config'
 import { IntegrationDispatcher } from '../../src/integrations/dispatcher'
+import { parseAllowlist } from '../../src/lib/net-guard'
 import { WebhookDispatcher } from '../../src/webhooks/dispatcher'
 import { createSession, type SeededOrg, seedOrg } from './helpers'
 
@@ -90,7 +93,7 @@ describe.skipIf(!hasInfra)('outbound requests check their destination when they 
       encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
       logger: quiet,
       maxAttempts: 3,
-      allowPrivateTargets: false,
+      targets: {},
     })
     await dispatcher.onReceive({
       orgId: org.orgId,
@@ -113,17 +116,20 @@ describe.skipIf(!hasInfra)('outbound requests check their destination when they 
   })
 
   it('a webhook whose receiver redirects inward goes dead without the inward request', async () => {
-    stubNetwork((url) =>
-      url.startsWith('https://hooks.example.com')
-        ? new Response(null, { status: 307, headers: { location: 'http://127.0.0.1:2900/' } })
-        : new Response('internal'),
-    )
+    // An allowlisted receiver on loopback, so the real pinned connection runs.
+    const seen: string[] = []
+    const server = createServer((request, response) => {
+      seen.push(request.url ?? '')
+      response.writeHead(307, { location: `http://inner.test:${port}/internal` }).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as AddressInfo).port
 
     const [hook] = await app.db
       .insert(schema.webhooks)
       .values({
         orgId: org.orgId,
-        url: 'https://hooks.example.com/awah',
+        url: `http://hooks.test:${port}/awah`,
         secret: 's'.repeat(32),
         events: ['*'],
       })
@@ -142,23 +148,31 @@ describe.skipIf(!hasInfra)('outbound requests check their destination when they 
       batchSize: 50,
       requestTimeoutMs: 2000,
       maxAttempts: 3,
-      allowPrivateTargets: false,
-      resolve: async () => ['93.184.216.34'],
+      targets: { allowlist: parseAllowlist(`hooks.test:${port}`) },
+      // Both names land on loopback; only the first one is allowlisted.
+      resolve: async () => ['127.0.0.1'],
     })
     dispatcher.start()
-    let status: string | undefined
-    for (let i = 0; i < 100 && status !== 'dead'; i++) {
+    let row: { status: string; lastError: string | null } | undefined
+    for (let i = 0; i < 150 && row?.status !== 'dead'; i++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
-      const [row] = await app.db
-        .select({ status: schema.webhookDeliveries.status })
+      ;[row] = await app.db
+        .select({
+          status: schema.webhookDeliveries.status,
+          lastError: schema.webhookDeliveries.lastError,
+        })
         .from(schema.webhookDeliveries)
         .where(eq(schema.webhookDeliveries.id, delivery.id))
-      status = row?.status
     }
     await dispatcher.stop()
+    await new Promise((resolve) => server.close(resolve))
 
-    expect(status).toBe('dead')
-    expect(requested.some((url) => url.includes('127.0.0.1'))).toBe(false)
-    expect(requested[0]).toBe('https://hooks.example.com/awah')
+    expect(row?.status).toBe('dead')
+    // The receiver was called; the address it pointed at was not.
+    expect(seen.filter((url) => url === '/awah').length).toBeGreaterThan(0)
+    expect(seen).not.toContain('/internal')
+    // The refusal names the host, never the address it resolved to.
+    expect(row?.lastError).toContain('inner.test')
+    expect(row?.lastError).not.toContain('127.0.0.1')
   })
 })

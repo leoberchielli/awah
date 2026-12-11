@@ -53,21 +53,32 @@ reporting a deliberate decision as a flaw.
   the server fetch it: webhook subscriptions, the Chatwoot and Typebot base
   URLs, the HTTP connector — whose test button returns the response body on
   screen — and `media.url` in a send, whose bytes go back out over WhatsApp.
-  Every one of them refuses a destination that resolves to loopback, a private
-  range, link-local (including `169.254.169.254`, where cloud providers keep
-  instance credentials), CGNAT, multicast or any IPv6 outside global unicast —
-  and IPv4 written inside IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:7f00:1]`, 6to4,
-  NAT64) is judged by the IPv4 it carries. The check runs on every request, not
-  only when the URL was saved, and on every redirect hop: redirects are followed
-  by hand, each new address checked like the first, and a hop to another origin
-  drops every credential header. `media.url` does not follow redirects at all.
+  All of them, and the bootstrap webhook, go through one function
+  (`safeFetch`) at the moment of each request, not only when the URL was saved.
+  It resolves the name once, refuses any address that is loopback, private,
+  link-local (including `169.254.169.254` and `fd00:ec2::254`, where cloud
+  providers keep instance credentials), CGNAT, multicast or any IPv6 outside
+  global unicast — IPv4 written inside IPv6 (`[::ffff:7f00:1]`, `[::127.0.0.1]`,
+  6to4, NAT64) is judged by the IPv4 it carries, and `0x7f.1`, `2130706433` and
+  `127.1` are loopback like `127.0.0.1` — and then **connects to the address it
+  judged**, never resolving the name again, which closes DNS rebinding.
+  Redirects are followed by hand, at most three, each hop judged the same way;
+  a hop to another origin drops every credential header. Responses are read up
+  to a size ceiling and a deadline. Refusals name the host, never the address
+  it resolved to, and what the other side answered is not kept in `lastError`
+  or in the webhook delivery log.
 
-  `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` turns the restriction off for
-  webhooks and integrations on an instance that genuinely talks to an internal
-  Chatwoot or n8n. It does **not** open `media.url`: that one has its own
-  switch, `MEDIA_URL_ALLOW_PRIVATE` (off by default), because any operator key
-  can send media while only an administrator configures integrations. Do not
-  set either on anything the public can reach.
+  **Private destinations are named, not opened.** When a receiver really is
+  internal — the ICSIS app next to the gateway, a Chatwoot on the same Docker
+  network — list it in `PRIVATE_TARGET_ALLOWLIST` as an exact `host:port`
+  (`PRIVATE_TARGET_ALLOWLIST=app:3000,chatwoot:3000`). No wildcards, no CIDR:
+  a private address is accepted only when the URL's host (case-insensitive) and
+  port (explicit, or the scheme's default) match an entry. The allowlist covers
+  webhooks, integrations and the bootstrap webhook; it **never** covers
+  `media.url`, which only ever reaches public addresses — files on an internal
+  server are sent as base64. `ALLOW_PRIVATE_INTEGRATION_TARGETS=true`, which
+  used to open every private address, is a development shortcut now:
+  production refuses to boot with it.
 
 ### What is not protected
 
@@ -99,14 +110,11 @@ reporting a deliberate decision as a flaw.
 - **Distributed denial of service.** There is rate limiting per key and per IP,
   and a body size cap. That holds off ordinary abuse, not a coordinated attack —
   for that, put a proxy or CDN in front.
-- **DNS rebinding on an outbound URL.** The destination check resolves the name
-  and refuses private answers, but the connection happens a moment later and can
-  land somewhere else if the name is under an attacker's control and answers
-  differently each time. Closing that means pinning the socket to the address
-  that was checked, which the platform's `fetch` does not expose. On an instance
-  where anyone can register a webhook — a public demo, say — the answer is a
-  network policy underneath the process, not a check inside it: the demo runs
-  with the private ranges denied at the kernel by systemd.
+- **An allowlisted destination itself.** Naming `app:3000` in
+  `PRIVATE_TARGET_ALLOWLIST` trusts whatever answers there: an admin who can
+  set a webhook or the HTTP connector's URL can reach that one service, and the
+  connector's test button shows its answer. List only the receivers the
+  gateway is meant to call.
 
 ## Before exposing an instance
 
@@ -145,10 +153,10 @@ does not.
 7. **Close registration.** `POST /v1/auth/register` already closes itself once an
    organization exists, but check that it does exist before opening the door.
 
-8. **Leave `ALLOW_PRIVATE_INTEGRATION_TARGETS` and `MEDIA_URL_ALLOW_PRIVATE`
-   off.** On by default they are not, and they should stay that way anywhere
-   untrusted people can create a webhook, an integration or a send: the URL they
-   choose is a request your server makes, from inside your network.
+8. **Name internal destinations, do not open the network.** Production
+   refuses `ALLOW_PRIVATE_INTEGRATION_TARGETS=true`. An internal receiver goes
+   in `PRIVATE_TARGET_ALLOWLIST` as an exact `host:port`, and nothing else
+   private is reachable.
 
 ## Disclosure
 

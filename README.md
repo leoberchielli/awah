@@ -695,6 +695,20 @@ the **raw bytes** of the body, not over re-serialized JSON: re-serializing
 produces similar bytes, not identical ones, and the HMAC would fail
 intermittently and inexplicably.
 
+### Where the gateway will deliver
+
+Webhook URLs, integration addresses and `media.url` reach **public addresses
+only**, checked at every request and with the connection pinned to the address
+that was checked (no DNS rebinding, redirects re-checked hop by hop). An
+internal receiver is named as an exact `host:port`:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+`media.url` never reaches a private address, allowlist or not. Details in
+[SECURITY.md](SECURITY.md).
+
 ## Integrations
 
 AWAH has no inbox and no flow builder, and that is a decision, not a gap.

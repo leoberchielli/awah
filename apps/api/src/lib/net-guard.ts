@@ -1,5 +1,8 @@
 import { lookup } from 'node:dns/promises'
+import http from 'node:http'
+import https from 'node:https'
 import { isIP } from 'node:net'
+import { Readable, Transform } from 'node:stream'
 import { badRequest } from './errors'
 
 /**
@@ -114,22 +117,63 @@ export function isPrivateAddress(ip: string): boolean {
   return true
 }
 
-export interface TargetCheckOptions {
+/**
+ * One private destination an operator named on purpose: an exact host and an
+ * exact port, nothing wider. `PRIVATE_TARGET_ALLOWLIST=app:3000,n8n:5678`.
+ */
+export interface AllowEntry {
+  host: string
+  port: number
+}
+
+/** Parses `host:port,[fd00::1]:8080`. Throws on anything that is not exact. */
+export function parseAllowlist(raw: string | undefined): AllowEntry[] {
+  if (!raw?.trim()) return []
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const match = /^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):(\d{1,5})$/.exec(item)
+      const port = Number(match?.[2])
+      if (!match?.[1] || !Number.isInteger(port) || port < 1 || port > 65_535) {
+        throw new Error(
+          `PRIVATE_TARGET_ALLOWLIST: "${item}" is not host:port. No wildcards, no CIDR, the port is required.`,
+        )
+      }
+      return { host: match[1].replace(/^\[|\]$/g, '').toLowerCase(), port }
+    })
+}
+
+/** Where the server may send a request someone else chose. */
+export interface TargetPolicy {
+  /** Exact host:port pairs that may resolve to private addresses. */
+  allowlist?: readonly AllowEntry[]
   /**
-   * Lets private addresses through.
-   *
-   * There is a legitimate case for it — a Chatwoot on the same Docker network,
-   * an n8n on the LAN — and it is why this is a setting and not a hard rule.
-   * It is off by default because the damage when it is wrong is silent, and
-   * whoever needs it knows they need it.
+   * Every private address allowed. Development only: in production the boot
+   * refuses `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` and the allowlist is the
+   * only way to an internal destination.
    */
   allowPrivate?: boolean
-  /** Field name, so the error says which URL was refused. */
-  field?: string
-  /** The setting that opts back in, named in the refusal. */
-  optInSetting?: string
   /** Injected in tests. Defaults to the system resolver. */
   resolve?: (hostname: string) => Promise<string[]>
+}
+
+/** The policy for webhooks and integrations, from the environment. */
+export function targetPolicy(env: {
+  NODE_ENV: string
+  ALLOW_PRIVATE_INTEGRATION_TARGETS: boolean
+  PRIVATE_TARGET_ALLOWLIST: readonly AllowEntry[]
+}): TargetPolicy {
+  return {
+    allowlist: env.PRIVATE_TARGET_ALLOWLIST,
+    allowPrivate: env.NODE_ENV !== 'production' && env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
+  }
+}
+
+export interface TargetCheckOptions extends TargetPolicy {
+  /** Field name, so the error says which URL was refused. */
+  field?: string
 }
 
 async function defaultResolve(hostname: string): Promise<string[]> {
@@ -137,21 +181,38 @@ async function defaultResolve(hostname: string): Promise<string[]> {
   return addresses.map((entry) => entry.address)
 }
 
+function portOf(url: URL): number {
+  return url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80
+}
+
+function allowlisted(url: URL, allowlist: readonly AllowEntry[] | undefined): boolean {
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const port = portOf(url)
+  return Boolean(allowlist?.some((entry) => entry.host === host && entry.port === port))
+}
+
+/** A URL that passed the check, with the addresses it may be reached at. */
+export interface CheckedTarget {
+  url: URL
+  addresses: string[]
+}
+
 /**
- * Refuses a URL the server should not be asked to fetch.
+ * Resolves and judges a URL the server is about to fetch.
  *
- * Resolving the name here still leaves a gap: DNS can answer with a public
- * address now and a private one at connect time, moments later. Closing it
- * completely means pinning the connection to the address that was checked,
- * which the platform's `fetch` does not expose. What this does close is every
- * direct attempt — an IP literal, `localhost`, an internal name — which is what
- * the exposure actually looked like. The residual case is written down in
- * SECURITY.md rather than left for someone to discover.
+ * Only http and https, no credentials in the address, and every address the
+ * name resolves to has to be public — unless this exact host and port are in
+ * `PRIVATE_TARGET_ALLOWLIST`. The addresses come back so the connection can be
+ * pinned to them (`safeFetch`): checking a name and then letting the socket
+ * resolve it again is the gap DNS rebinding goes through.
+ *
+ * Refusals never carry the address a name resolved to: whoever reads the error
+ * (a viewer looking at `lastError`) would otherwise get an internal DNS map.
  */
-export async function assertPublicTarget(
+export async function checkTarget(
   raw: string,
   options: TargetCheckOptions = {},
-): Promise<URL> {
+): Promise<CheckedTarget> {
   const field = options.field ?? 'url'
 
   let url: URL
@@ -176,66 +237,90 @@ export async function assertPublicTarget(
     throw badRequest(`The ${field} must not carry credentials in the address.`)
   }
 
-  if (options.allowPrivate) return url
-
   const hostname = url.hostname.replace(/^\[|\]$/g, '')
-
-  if (isIP(hostname)) {
-    if (isPrivateAddress(hostname)) throw refusal(field, hostname, options.optInSetting)
-    return url
-  }
-
   let addresses: string[]
-  try {
-    addresses = await (options.resolve ?? defaultResolve)(hostname)
-  } catch {
-    throw badRequest(
-      `The ${field} points at "${hostname}", which does not resolve from this server.`,
-    )
+  if (isIP(hostname)) {
+    addresses = [hostname]
+  } else {
+    try {
+      addresses = await (options.resolve ?? defaultResolve)(hostname)
+    } catch {
+      throw badRequest(
+        `The ${field} points at "${hostname}", which does not resolve from this server.`,
+      )
+    }
+  }
+  if (addresses.length === 0 || addresses.some((a) => !isIP(a))) throw refusal(field, hostname)
+
+  const privateOk = options.allowPrivate || allowlisted(url, options.allowlist)
+  // Every answer has to be acceptable: one private address in the set is enough.
+  if (!privateOk && addresses.some((address) => isPrivateAddress(address))) {
+    throw refusal(field, hostname)
   }
 
-  if (addresses.length === 0) throw refusal(field, hostname, options.optInSetting)
-
-  // Every answer has to be public: one private address in the set is enough.
-  const offender = addresses.find((address) => isPrivateAddress(address))
-  if (offender) throw refusal(field, `${hostname} (${offender})`, options.optInSetting)
-
-  return url
+  return { url, addresses }
 }
 
-function refusal(field: string, target: string, setting = 'ALLOW_PRIVATE_INTEGRATION_TARGETS') {
+/**
+ * `checkTarget` for callers that only need the verdict — saving a webhook or
+ * an integration, provisioning at boot.
+ *
+ * A destination the operator allowed by name is accepted without resolving it
+ * now: at boot, the container it names may not be up yet. Nothing is lost,
+ * because every request still goes through `safeFetch`, which resolves, judges
+ * and pins at the moment of use.
+ */
+export async function assertPublicTarget(
+  raw: string,
+  options: TargetCheckOptions = {},
+): Promise<URL> {
+  let url: URL | null = null
+  try {
+    url = new URL(raw)
+  } catch {
+    // checkTarget below gives the error.
+  }
+  if (
+    url &&
+    (url.protocol === 'http:' || url.protocol === 'https:') &&
+    !url.username &&
+    !url.password &&
+    (options.allowPrivate || allowlisted(url, options.allowlist))
+  ) {
+    return url
+  }
+  return (await checkTarget(raw, options)).url
+}
+
+function refusal(field: string, target: string) {
   return badRequest(
     [
-      `The ${field} points at ${target}, which is inside this server's own network.`,
+      `The ${field} points at ${target}, which resolves inside this server's own network.`,
       'The gateway refuses it: a URL someone else chooses must not be a way to reach',
       'services that are not on the internet. If the destination really is internal —',
-      'a Chatwoot on the same Docker network, for instance — start the instance with',
-      `${setting}=true.`,
+      'a Chatwoot on the same Docker network, for instance — list its exact host and',
+      'port in PRIVATE_TARGET_ALLOWLIST (e.g. chatwoot:3000).',
     ].join(' '),
   )
 }
 
-/**
- * How a connector reaches the address it was configured with. Every request
- * goes through `guardedFetch`, so the destination is checked at each use and on
- * every redirect hop, not only when the integration was saved.
- */
-export interface OutboundOptions {
+/** What a connector takes: the policy plus, in tests, a fake network. */
+export interface OutboundOptions extends TargetPolicy {
   fetch?: typeof fetch
-  /** `ALLOW_PRIVATE_INTEGRATION_TARGETS`. Off unless the instance opted in. */
-  allowPrivate?: boolean
-  /** Injected in tests. */
-  resolve?: (hostname: string) => Promise<string[]>
 }
 
-export interface GuardedFetchOptions extends TargetCheckOptions {
-  /** Injected in tests. Defaults to the platform's `fetch`. */
+export interface SafeFetchOptions extends TargetCheckOptions {
+  /** Injected in tests: replaces the pinned connection with a fake network. */
   fetchImpl?: typeof fetch
   /**
    * Redirect hops followed, each one checked like the first address.
    * Zero refuses any redirect.
    */
   maxRedirects?: number
+  /** Whole-request deadline, redirects included. */
+  timeoutMs?: number
+  /** Ceiling on the response body; the transfer stops when it is crossed. */
+  maxBytes?: number
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
@@ -243,37 +328,127 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308])
 /** What survives a hop to another origin: nothing that authenticates. */
 const CROSS_ORIGIN_HEADERS = new Set(['accept', 'content-type', 'user-agent'])
 
+const NULL_BODY = new Set([101, 204, 205, 304])
+
 /**
- * `fetch` for a URL someone else chose.
+ * One request over a socket that can only reach the addresses already judged.
  *
- * The check in `assertPublicTarget` only covers the address it is given. Left
- * to itself, `fetch` follows a `302 Location: http://169.254.169.254/` without
- * asking anyone — so a public URL that redirects inward walks straight past the
- * guard, and the connector test button hands the internal page back. Here
- * redirects are followed by hand, and every hop is checked as if the caller
- * had typed it. A hop to another origin also drops every header that is not
- * plainly harmless: `fetch` itself only strips `authorization`, and Chatwoot's
- * token travels as `api_access_token`.
- *
- * Every outbound request to a caller-chosen URL goes through here, so the check
- * also runs at each use and not only when the URL was saved: a name that
- * resolved to a public address then may resolve to 127.0.0.1 now.
+ * The name is not resolved again at connect time: `lookup` answers with the
+ * checked addresses, so a resolver that says "public" to the check and
+ * "127.0.0.1" a moment later never gets the second question. TLS still
+ * verifies the certificate against the hostname.
  */
-export async function guardedFetch(
+function pinnedRequest(
+  url: URL,
+  init: { method: string; headers: Headers; body?: string | Buffer; signal: AbortSignal },
+  addresses: string[],
+  maxBytes: number | undefined,
+): Promise<Response> {
+  const transport = url.protocol === 'https:' ? https : http
+  const pinned = addresses.map((address) => ({ address, family: isIP(address) }))
+
+  return new Promise<Response>((resolve, reject) => {
+    const request = transport.request(
+      url,
+      {
+        method: init.method,
+        headers: Object.fromEntries(init.headers),
+        signal: init.signal,
+        lookup: ((
+          _hostname: string,
+          options: { all?: boolean },
+          callback: (error: Error | null, address: unknown, family?: number) => void,
+        ) => {
+          const first = pinned[0]
+          if (options?.all) callback(null, pinned)
+          else callback(null, first?.address, first?.family)
+        }) as never,
+      },
+      (response) => {
+        const status = response.statusCode ?? 502
+        const headers = new Headers()
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (Array.isArray(value)) for (const v of value) headers.append(name, v)
+          else if (value !== undefined) headers.set(name, value)
+        }
+
+        if (NULL_BODY.has(status) || init.method === 'HEAD') {
+          response.resume()
+          resolve(new Response(null, { status, headers }))
+          return
+        }
+
+        let total = 0
+        const capped = new Transform({
+          transform(chunk: Buffer, _encoding, done) {
+            total += chunk.length
+            if (maxBytes !== undefined && total > maxBytes) {
+              done(new Error(`The response is larger than the ${maxBytes}-byte limit.`))
+              response.destroy()
+              return
+            }
+            done(null, chunk)
+          },
+        })
+        response.on('error', (error) => capped.destroy(error))
+        response.pipe(capped)
+        resolve(
+          new Response(Readable.toWeb(capped) as unknown as ReadableStream, { status, headers }),
+        )
+      },
+    )
+    request.on('error', reject)
+    if (init.body !== undefined) request.write(init.body)
+    request.end()
+  })
+}
+
+/**
+ * The only way this server fetches a URL someone else chose.
+ *
+ * Webhooks, the three integrations, `media.url` and the bootstrap webhook all
+ * go through here, at the moment of use — not only when the URL was saved,
+ * since a name that resolved to a public address then can resolve to
+ * 127.0.0.1 now. Each hop is resolved once, judged (`checkTarget`) and
+ * connected to the judged address only. Redirects are followed by hand, at
+ * most `maxRedirects`, each new address judged like the first; a hop to
+ * another origin drops every header that is not plainly harmless (`fetch`
+ * itself only strips `authorization`, and Chatwoot's token travels as
+ * `api_access_token`).
+ */
+export async function safeFetch(
   raw: string | URL,
   init: RequestInit = {},
-  options: GuardedFetchOptions = {},
+  options: SafeFetchOptions = {},
 ): Promise<Response> {
-  const doFetch = options.fetchImpl ?? fetch
   const maxRedirects = options.maxRedirects ?? 3
+  const signals = [init.signal, options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : null]
+  const signal = AbortSignal.any(signals.filter((s): s is AbortSignal => Boolean(s)))
 
-  let url = await assertPublicTarget(String(raw), options)
+  let target = await checkTarget(String(raw), options)
   let method = (init.method ?? 'GET').toUpperCase()
-  let body = init.body
-  let headers = init.headers
+  let body = init.body as string | Buffer | undefined
+  let headers = new Headers(init.headers)
 
   for (let hop = 0; ; hop++) {
-    const response = await doFetch(url, { ...init, method, body, headers, redirect: 'manual' })
+    const response = options.fetchImpl
+      ? await options.fetchImpl(target.url, {
+          ...init,
+          method,
+          body,
+          headers: hop === 0 ? init.headers : headers,
+          signal,
+          redirect: 'manual',
+        })
+      : await pinnedRequest(
+          target.url,
+          { method, headers, body, signal },
+          target.addresses,
+          options.maxBytes,
+        ).catch((error: unknown) => {
+          throw connectionFailure(options.field ?? 'url', target.url.hostname, error)
+        })
+
     const location = response.headers.get('location')
     if (!REDIRECTS.has(response.status) || !location) return response
 
@@ -286,11 +461,11 @@ export async function guardedFetch(
       )
     }
 
-    const next = await assertPublicTarget(new URL(location, url).toString(), options)
+    const next = await checkTarget(new URL(location, target.url).toString(), options)
 
-    if (next.origin !== url.origin) {
+    if (next.url.origin !== target.url.origin) {
       const kept = new Headers()
-      for (const [name, value] of new Headers(headers)) {
+      for (const [name, value] of headers) {
         if (CROSS_ORIGIN_HEADERS.has(name)) kept.set(name, value)
       }
       headers = kept
@@ -300,11 +475,24 @@ export async function guardedFetch(
     if (response.status === 303 || (method === 'POST' && response.status < 303)) {
       method = 'GET'
       body = undefined
-      const withoutBody = new Headers(headers)
-      withoutBody.delete('content-type')
-      headers = withoutBody
+      headers.delete('content-type')
     }
 
-    url = next
+    target = next
   }
+}
+
+/**
+ * A failed connection, without the address: Node's own message ("connect
+ * ECONNREFUSED 10.0.0.7:3000") would put the resolved IP into lastError,
+ * which viewers read. The code says enough to act on.
+ */
+function connectionFailure(field: string, host: string, error: unknown): Error {
+  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+    return error
+  }
+  const code = (error as { code?: unknown })?.code
+  return new Error(
+    `Could not reach the ${field} at ${host}${typeof code === 'string' ? ` (${code})` : ''}.`,
+  )
 }

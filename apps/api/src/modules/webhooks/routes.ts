@@ -6,7 +6,7 @@ import { type AuthContext, requireAuth } from '../../auth/plugin'
 import { coversAll } from '../../auth/scope'
 import { randomToken } from '../../lib/crypto'
 import { forbidden, notFound } from '../../lib/errors'
-import { assertPublicTarget } from '../../lib/net-guard'
+import { assertPublicTarget, targetPolicy } from '../../lib/net-guard'
 import { replayDeadDeliveries, WEBHOOK_EVENTS } from '../../webhooks/emit'
 
 const webhookSchema = z.object({
@@ -96,9 +96,7 @@ export async function webhookRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const auth = requireAuth(request)
       assertSubscribable(auth, request.body.sessionScope)
-      await assertPublicTarget(request.body.url, {
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-      })
+      await assertPublicTarget(request.body.url, targetPolicy(app.env))
       const secret = randomToken(32)
 
       const [webhook] = await app.db
@@ -149,9 +147,7 @@ export async function webhookRoutes(app: FastifyInstance) {
       // A subscription that starts public and is edited to point inside would
       // walk straight past a check that only ran on creation.
       if (request.body.url) {
-        await assertPublicTarget(request.body.url, {
-          allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-        })
+        await assertPublicTarget(request.body.url, targetPolicy(app.env))
       }
 
       const [updated] = await app.db

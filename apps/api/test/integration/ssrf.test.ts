@@ -95,7 +95,7 @@ describe.skipIf(!hasInfra)('URLs pointing into the private network', () => {
     })
 
     expect(response.statusCode).toBe(400)
-    expect(response.json().error.message).toContain('ALLOW_PRIVATE_INTEGRATION_TARGETS')
+    expect(response.json().error.message).toContain('PRIVATE_TARGET_ALLOWLIST')
   })
 
   it('refuses Chatwoot discovery pointed at an internal address', async () => {

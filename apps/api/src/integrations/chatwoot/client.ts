@@ -1,4 +1,4 @@
-import { guardedFetch, type OutboundOptions } from '../../lib/net-guard'
+import { type OutboundOptions, safeFetch } from '../../lib/net-guard'
 import type { ChatwootConfig } from '../config'
 
 export class ChatwootError extends Error {
@@ -66,7 +66,7 @@ export class ChatwootClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const response = await guardedFetch(
+      const response = await safeFetch(
         `${this.config.baseUrl}${path}`,
         {
           ...init,
@@ -80,6 +80,8 @@ export class ChatwootClient {
         {
           fetchImpl: this.options.fetch,
           allowPrivate: this.options.allowPrivate,
+          allowlist: this.options.allowlist,
+          maxBytes: 1024 * 1024,
           resolve: this.options.resolve,
           field: 'Chatwoot address',
         },
@@ -89,11 +91,11 @@ export class ChatwootClient {
       const body = text ? safeJson(text) : null
 
       if (!response.ok) {
-        const detail =
-          (body as { message?: string; error?: string })?.message ??
-          (body as { error?: string })?.error ??
-          text.slice(0, 200)
-        throw new ChatwootError(response.status, `Chatwoot responded ${response.status}: ${detail}`)
+        /*
+         * Status only. The body of the other side's answer may be an internal
+         * page, and this message ends up in lastError, which viewers read.
+         */
+        throw new ChatwootError(response.status, `Chatwoot responded ${response.status}.`)
       }
 
       return body as T

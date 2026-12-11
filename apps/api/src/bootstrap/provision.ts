@@ -2,7 +2,7 @@ import { and, type Database, eq, schema, sql } from '@awah/db'
 import { parseApiKey } from '../auth/api-key'
 import { bootstrapWebhookEvents, type Env } from '../env'
 import { hashToken, safeEqual } from '../lib/crypto'
-import { assertPublicTarget } from '../lib/net-guard'
+import { assertPublicTarget, targetPolicy } from '../lib/net-guard'
 import { slugify } from '../lib/slug'
 
 interface ProvisionLogger {
@@ -48,7 +48,7 @@ export async function provisionFromEnv(
   if (webhookUrl) {
     // Same rule as a webhook created through the API.
     await assertPublicTarget(webhookUrl, {
-      allowPrivate: env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
+      ...targetPolicy(env),
       field: 'AWAH_BOOTSTRAP_WEBHOOK_URL',
     })
   }

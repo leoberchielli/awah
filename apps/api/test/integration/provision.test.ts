@@ -22,7 +22,8 @@ describe.skipIf(!hasInfra)('declarative provisioning', () => {
     loadEnv({
       ...process.env,
       AWAH_BOOTSTRAP_ORG_NAME: orgName,
-      ALLOW_PRIVATE_INTEGRATION_TARGETS: 'true',
+      // The ICSIS setup: one internal receiver, named exactly.
+      PRIVATE_TARGET_ALLOWLIST: 'app:3000',
       ...extra,
     })
 
