@@ -13,7 +13,7 @@ import {
 } from 'fastify-type-provider-zod'
 import Redis from 'ioredis'
 import { bearerFrom, parseApiKey } from './auth/api-key'
-import { authPlugin } from './auth/plugin'
+import { authPlugin, resolveAuth } from './auth/plugin'
 import { dashboardPlugin, isServerRoute } from './dashboard/plugin'
 import { demoPlugin } from './demo/plugin'
 import type { Env } from './env'
@@ -174,12 +174,24 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
      * attempts on `POST /v1/auth/login`, a route whose whole protection is a
      * limit of ten per five minutes, and not one of them was refused.
      *
-     * Only the public prefix goes into the key. It identifies the credential
-     * without the secret ever reaching the limiter's storage.
+     * And "a key" has to mean a key that authenticates. Well-formed was not
+     * enough either: the prefix is public, so anyone could send
+     * `awah_<someone's prefix>_garbage` and spend — and exhaust — that key's
+     * allowance, and a made-up prefix per request still bought a fresh bucket.
+     * The key is verified here (the result is kept on the request, so the
+     * permission check does not look it up twice); anything that does not
+     * authenticate is counted by IP. Only the key id goes into the limiter's
+     * storage, never the secret.
      */
-    keyGenerator: (request) => {
-      const parsed = parseApiKey(bearerFrom(request.headers.authorization) ?? '')
-      return parsed ? `k:${parsed.prefix}` : `i:${request.ip}`
+    keyGenerator: async (request) => {
+      if (parseApiKey(bearerFrom(request.headers.authorization) ?? '')) {
+        const auth = await resolveAuth(app, request).catch(() => null)
+        if (auth?.kind === 'api_key' && auth.apiKeyId) {
+          request.auth = auth
+          return `k:${auth.apiKeyId}`
+        }
+      }
+      return `i:${request.ip}`
     },
   })
 

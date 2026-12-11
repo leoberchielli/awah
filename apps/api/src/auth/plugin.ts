@@ -114,7 +114,7 @@ async function authFromSession(
   }
 }
 
-async function resolveAuth(
+export async function resolveAuth(
   app: FastifyInstance,
   request: FastifyRequest,
 ): Promise<AuthContext | null> {
