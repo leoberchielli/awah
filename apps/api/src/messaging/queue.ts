@@ -1,5 +1,7 @@
 import type { MessageType } from '@awah/db'
 import { type Database, sql } from '@awah/db'
+import { pickFair } from '../lib/fair-claim'
+import { markServed, servedAt } from '../lib/fair-turns'
 
 /**
  * Outbox queue operations.
@@ -30,52 +32,49 @@ export type ClaimRef = Pick<ClaimedJob, 'id' | 'claimId'>
 /**
  * Claims up to `limit` eligible sends.
  *
- * Two guarantees live in this query:
+ * Three guarantees live here:
  *
  * 1. **FIFO per chat** — `DISTINCT ON (session_id, chat_id) … ORDER BY seq`
- *    takes only the head of each conversation's queue, and the `NOT EXISTS`
- *    stops the next one from being claimed while the previous one is still on
+ *    offers only the head of each conversation's queue, and the `NOT EXISTS`
+ *    stops the next one from being offered while the previous one is still on
  *    its way out. Different chats go on in parallel.
- * 2. **Exclusivity between workers** — the `UPDATE … WHERE status = 'queued'`
- *    only affects rows that were still queued. If another replica claimed one
- *    in the meantime, the status has already changed and the row simply does
- *    not come back in the RETURNING. Same effect as a SKIP LOCKED, without the
- *    risk of combining an explicit lock with an aggregated subquery.
- */
-/**
- * How the claim shares the node's slots, so that no tenant takes them all.
- *
- * Each organization with work waiting (or in flight) gets an equal share of
- * the slots minus one, so at least one slot stays free for an organization
- * that has nothing in flight yet; the share never passes `perOrgMax`, and one
- * session never passes `perSessionMax`. The heads are taken in turns —
- * every organization's first, then every one's second.
+ * 2. **No tenant keeps another waiting** — which heads are taken is decided by
+ *    `pickFair` (lib/fair-claim.ts): a fixed ceiling per organization and per
+ *    session, a reserve of slots for organizations with nothing in flight,
+ *    and the organization served longest ago first. What is in flight comes
+ *    from the database (`sending` with a live claim), so it counts every
+ *    replica, and the claim runs under an advisory lock so two replicas never
+ *    read the same counts and both fill the same share.
+ * 3. **Exclusivity between workers** — the `UPDATE … WHERE status = 'queued'`
+ *    only affects rows that were still queued.
  */
 export interface ClaimFairness {
-  /** Total slots on this node. */
+  /** Send slots on this node, and how many are taken here now. */
   capacity: number
-  /** Deliveries in flight on this node, per organization and per session. */
-  busyOrgs: Record<string, number>
-  busySessions: Record<string, number>
+  localInFlight: number
+  /** Slots only an organization with nothing in flight may take. */
+  reserve: number
   perOrgMax: number
   perSessionMax: number
-}
-
-const UNLIMITED: ClaimFairness = {
-  capacity: 1_000_000,
-  busyOrgs: {},
-  busySessions: {},
-  perOrgMax: 1_000_000,
-  perSessionMax: 1_000_000,
+  /** A `sending` row older than this (no heartbeat) no longer counts as in flight. */
+  stuckAfterMs: number
 }
 
 export async function claimOutbox(
   db: Database,
   sessionIds: string[],
   limit: number,
-  fairness: ClaimFairness = UNLIMITED,
+  fairness?: ClaimFairness,
 ): Promise<ClaimedJob[]> {
   if (sessionIds.length === 0 || limit <= 0) return []
+  const rules: ClaimFairness = fairness ?? {
+    capacity: limit,
+    localInFlight: 0,
+    reserve: 0,
+    perOrgMax: limit,
+    perSessionMax: limit,
+    stuckAfterMs: 120_000,
+  }
 
   /**
    * One parameter per id, instead of an interpolated array. Interpolating the
@@ -88,83 +87,113 @@ export async function claimOutbox(
     sql`, `,
   )
 
-  const result = await db.execute(sql`
-    WITH heads AS (
-      SELECT DISTINCT ON (o.session_id, o.chat_id)
-        o.id, o.org_id::text AS org_id, o.session_id::text AS session_id, o.available_at, o.seq
-      FROM outbox_messages o
-      WHERE o.status = 'queued'
-        AND o.available_at <= now()
-        AND o.session_id IN (${ids})
-        AND NOT EXISTS (
-          SELECT 1 FROM outbox_messages busy
-          WHERE busy.session_id = o.session_id
-            AND busy.chat_id = o.chat_id
-            AND busy.status = 'sending'
-        )
-      ORDER BY o.session_id, o.chat_id, o.seq
-    ),
-    busy_orgs AS (
-      SELECT key AS org_id, value::int AS n FROM jsonb_each_text(${JSON.stringify(fairness.busyOrgs)}::jsonb)
-    ),
-    busy_sessions AS (
-      SELECT key AS session_id, value::int AS n FROM jsonb_each_text(${JSON.stringify(fairness.busySessions)}::jsonb)
-    ),
-    orgs AS (
-      SELECT org_id FROM heads UNION SELECT org_id FROM busy_orgs
-    ),
-    share AS (
-      SELECT LEAST(${fairness.perOrgMax}, GREATEST(1, (${fairness.capacity} - 1) / GREATEST(1, count(*))))::int AS n
-      FROM orgs
-    ),
-    ranked AS (
-      SELECT h.id, h.org_id, h.session_id, h.available_at,
-        row_number() OVER (PARTITION BY h.org_id ORDER BY h.available_at, h.seq) AS org_turn,
-        row_number() OVER (PARTITION BY h.session_id ORDER BY h.available_at, h.seq) AS session_turn
-      FROM heads h
-    ),
-    picked AS (
-      SELECT r.id
-      FROM ranked r
-      LEFT JOIN busy_orgs bo ON bo.org_id = r.org_id
-      LEFT JOIN busy_sessions bs ON bs.session_id = r.session_id
-      WHERE r.org_turn + COALESCE(bo.n, 0) <= (SELECT n FROM share)
-        AND r.session_turn + COALESCE(bs.n, 0) <= ${fairness.perSessionMax}
-      ORDER BY r.org_turn, r.available_at
-      LIMIT ${limit}
-    )
-    UPDATE outbox_messages target
-    SET status = 'sending', claim_id = gen_random_uuid(), updated_at = now()
-    FROM picked
-    WHERE target.id = picked.id
-      AND target.status = 'queued'
-    RETURNING
-      target.id,
-      target.org_id,
-      target.session_id,
-      target.chat_id,
-      target.client_message_id,
-      target.type,
-      target.payload,
-      target.attempts,
-      target.max_attempts,
-      target.claim_id
-  `)
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('awah:outbox:claim', 0))`)
 
-  return [...result].map((row) => {
-    const r = row as Record<string, unknown>
-    return {
-      id: String(r.id),
-      orgId: String(r.org_id),
-      sessionId: String(r.session_id),
-      chatId: String(r.chat_id),
-      clientMessageId: String(r.client_message_id),
-      type: r.type as MessageType,
-      payload: (r.payload ?? {}) as Record<string, unknown>,
-      attempts: Number(r.attempts),
-      maxAttempts: Number(r.max_attempts),
-      claimId: String(r.claim_id),
+    const heads = await tx.execute(sql`
+      WITH heads AS (
+        SELECT DISTINCT ON (o.session_id, o.chat_id)
+          o.id, o.org_id, o.session_id, o.available_at, o.seq
+        FROM outbox_messages o
+        WHERE o.status = 'queued'
+          AND o.available_at <= now()
+          AND o.session_id IN (${ids})
+          AND NOT EXISTS (
+            SELECT 1 FROM outbox_messages busy
+            WHERE busy.session_id = o.session_id
+              AND busy.chat_id = o.chat_id
+              AND busy.status = 'sending'
+          )
+        ORDER BY o.session_id, o.chat_id, o.seq
+      )
+      SELECT id, org_id, session_id, available_at FROM (
+        SELECT h.*, row_number() OVER (PARTITION BY h.org_id ORDER BY h.available_at, h.seq) AS turn
+        FROM heads h
+      ) ranked
+      WHERE turn <= ${rules.perOrgMax}
+    `)
+    const candidates = [...heads].map((row) => {
+      const r = row as Record<string, unknown>
+      return {
+        id: String(r.id),
+        orgId: String(r.org_id),
+        groupId: String(r.session_id),
+        at: new Date(String(r.available_at)),
+      }
+    })
+    if (candidates.length === 0) return []
+
+    const busy = await tx.execute(sql`
+      SELECT org_id, session_id, count(*)::int AS n
+      FROM outbox_messages
+      WHERE status = 'sending'
+        AND updated_at > now() - (${rules.stuckAfterMs} || ' milliseconds')::interval
+      GROUP BY org_id, session_id
+    `)
+    const orgInFlight = new Map<string, number>()
+    const groupInFlight = new Map<string, number>()
+    for (const row of busy) {
+      const r = row as Record<string, unknown>
+      const n = Number(r.n)
+      orgInFlight.set(String(r.org_id), (orgInFlight.get(String(r.org_id)) ?? 0) + n)
+      groupInFlight.set(String(r.session_id), n)
     }
+
+    const picked = pickFair(candidates, {
+      capacity: rules.capacity,
+      localInFlight: rules.localInFlight,
+      reserve: rules.reserve,
+      perOrgMax: rules.perOrgMax,
+      perGroupMax: rules.perSessionMax,
+      orgInFlight,
+      groupInFlight,
+      servedAt: await servedAt(tx, 'outbox', candidates),
+      limit,
+    })
+    if (picked.length === 0) return []
+
+    const result = await tx.execute(sql`
+      UPDATE outbox_messages target
+      SET status = 'sending', claim_id = gen_random_uuid(), updated_at = now()
+      WHERE target.id IN (${sql.join(
+        picked.map((c) => sql`${c.id}::uuid`),
+        sql`, `,
+      )})
+        AND target.status = 'queued'
+      RETURNING
+        target.id,
+        target.org_id,
+        target.session_id,
+        target.chat_id,
+        target.client_message_id,
+        target.type,
+        target.payload,
+        target.attempts,
+        target.max_attempts,
+        target.claim_id
+    `)
+
+    const jobs = [...result].map((row) => {
+      const r = row as Record<string, unknown>
+      return {
+        id: String(r.id),
+        orgId: String(r.org_id),
+        sessionId: String(r.session_id),
+        chatId: String(r.chat_id),
+        clientMessageId: String(r.client_message_id),
+        type: r.type as MessageType,
+        payload: (r.payload ?? {}) as Record<string, unknown>,
+        attempts: Number(r.attempts),
+        maxAttempts: Number(r.max_attempts),
+        claimId: String(r.claim_id),
+      }
+    })
+    await markServed(
+      tx,
+      'outbox',
+      jobs.map((job) => job.orgId),
+    )
+    return jobs
   })
 }
 

@@ -1,0 +1,114 @@
+/**
+ * Which queued items a node takes when it has free slots, so that no set of
+ * tenants — one, a few arriving one after another, or many at once — can keep
+ * a newcomer waiting.
+ *
+ * Used by the outbox and by the webhook dispatcher. Every number here that
+ * describes "in flight" comes from the database, so the rules hold across
+ * replicas; only the node's own slot count is local, because the slots are.
+ *
+ * The rules:
+ *  - **A fixed ceiling per organization** (`perOrgMax`), the same whatever the
+ *    order of arrival. An earlier share no longer survives because the claim
+ *    only looked at newcomers.
+ *  - **A reserve** (`reserve` slots of the node) that only an organization with
+ *    nothing in flight anywhere may take, one item at a time. Organizations
+ *    already being served stop at `capacity - reserve`.
+ *  - **Round robin by organization**: the one served longest ago (or never)
+ *    goes first, then the next; within an organization, its oldest item.
+ *    A freed slot no longer goes back to whoever just released it.
+ */
+export interface FairCandidate {
+  id: string
+  orgId: string
+  /** Narrower ceiling inside the organization (a session), when there is one. */
+  groupId?: string
+  /** Queue order within the organization. */
+  at: Date
+}
+
+export interface FairState {
+  /** Slots on this node, and how many are taken here now. */
+  capacity: number
+  localInFlight: number
+  /** Slots only an organization with nothing in flight may take. */
+  reserve: number
+  /** Most items one organization may have in flight, across replicas. */
+  perOrgMax: number
+  /** Most items one group may have in flight, across replicas. */
+  perGroupMax?: number
+  /** In flight now, across replicas, from the database. */
+  orgInFlight: ReadonlyMap<string, number>
+  groupInFlight?: ReadonlyMap<string, number>
+  /** When each organization was last served; missing means never. */
+  servedAt: ReadonlyMap<string, Date>
+  /** Most items to take in this claim. */
+  limit: number
+}
+
+export function pickFair(candidates: FairCandidate[], state: FairState): FairCandidate[] {
+  const free = Math.min(state.capacity - state.localInFlight, state.limit)
+  if (free <= 0 || candidates.length === 0) return []
+  let general = Math.max(0, Math.min(free, state.capacity - state.reserve - state.localInFlight))
+  let reserved = free - general
+
+  const byOrg = new Map<string, FairCandidate[]>()
+  for (const candidate of [...candidates].sort((a, b) => a.at.getTime() - b.at.getTime())) {
+    const list = byOrg.get(candidate.orgId)
+    if (list) list.push(candidate)
+    else byOrg.set(candidate.orgId, [candidate])
+  }
+
+  // Served longest ago first; never served before anyone; ties by the oldest item waiting.
+  const order = [...byOrg.keys()].sort((a, b) => {
+    const sa = state.servedAt.get(a)?.getTime() ?? Number.NEGATIVE_INFINITY
+    const sb = state.servedAt.get(b)?.getTime() ?? Number.NEGATIVE_INFINITY
+    if (sa !== sb) return sa - sb
+    return (byOrg.get(a)?.[0]?.at.getTime() ?? 0) - (byOrg.get(b)?.[0]?.at.getTime() ?? 0)
+  })
+
+  const orgTaken = new Map<string, number>()
+  const groupTaken = new Map<string, number>()
+  const picked: FairCandidate[] = []
+
+  for (let progress = true; progress && general + reserved > 0; ) {
+    progress = false
+    for (const orgId of order) {
+      if (general + reserved <= 0) break
+      const queue = byOrg.get(orgId) as FairCandidate[]
+      const already = (state.orgInFlight.get(orgId) ?? 0) + (orgTaken.get(orgId) ?? 0)
+      if (already >= state.perOrgMax) continue
+
+      const index = queue.findIndex((c) => {
+        if (!c.groupId || state.perGroupMax === undefined) return true
+        const inGroup =
+          (state.groupInFlight?.get(c.groupId) ?? 0) + (groupTaken.get(c.groupId) ?? 0)
+        return inGroup < state.perGroupMax
+      })
+      if (index < 0) continue
+
+      if (general > 0) {
+        general -= 1
+      } else if (already === 0) {
+        // The reserve: only for an organization with nothing in flight anywhere.
+        reserved -= 1
+      } else {
+        continue
+      }
+
+      const [candidate] = queue.splice(index, 1) as [FairCandidate]
+      picked.push(candidate)
+      orgTaken.set(orgId, (orgTaken.get(orgId) ?? 0) + 1)
+      if (candidate.groupId) {
+        groupTaken.set(candidate.groupId, (groupTaken.get(candidate.groupId) ?? 0) + 1)
+      }
+      progress = true
+    }
+  }
+  return picked
+}
+
+/** Slots of `capacity` that a share in [0, 1] stands for, at least one. */
+export function shareOf(capacity: number, share: number): number {
+  return Math.max(1, Math.ceil(capacity * share))
+}

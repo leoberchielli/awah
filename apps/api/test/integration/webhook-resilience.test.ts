@@ -22,7 +22,8 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
   let org: SeededOrg
 
   beforeAll(async () => {
-    app = await buildApp(loadEnv())
+    // The app's own dispatcher would compete for these rows with real DNS; keep it idle.
+    app = await buildApp(loadEnv({ ...process.env, WEBHOOK_POLL_MS: '60000' }))
     await app.ready()
     org = await seedOrg(app.db)
   })
@@ -161,9 +162,15 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
    * every cycle, and the oldest-first claim gave it every slot: another
    * tenant's delivery waited out the whole timeout behind it.
    */
-  it.each([1, 2, 3])(
-    "%i tenants' hanging receivers do not delay another tenant past a cycle",
-    async (attackers) => {
+  it.each([
+    { label: '1 tenant', attackers: 1, deliveries: 30, staggerMs: 0 },
+    { label: '2 tenants', attackers: 2, deliveries: 30, staggerMs: 0 },
+    { label: '3 tenants', attackers: 3, deliveries: 30, staggerMs: 0 },
+    { label: '2 tenants arriving 1 s apart', attackers: 2, deliveries: 30, staggerMs: 1000 },
+    { label: '25 tenants with 2 each', attackers: 25, deliveries: 2, staggerMs: 0 },
+  ])(
+    '$label: hanging receivers do not delay another tenant past a cycle',
+    async ({ attackers, deliveries, staggerMs }) => {
       const hanging: Server = createTcpServer((socket) => {
         socket.on('error', () => {})
       })
@@ -176,15 +183,14 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
       const victim = await seedOrg(app.db)
       const others = await Promise.all(Array.from({ length: attackers }, () => seedOrg(app.db)))
       try {
-        // Thirty slow deliveries per attacking tenant, queued first: more than a whole batch.
-        for (const attacker of others) {
-          for (let i = 0; i < 6; i++) {
-            await queue(`http://slow.test:${hangingPort}/h${i}`, 5, attacker.orgId)
-          }
-        }
         const d = dispatcher(`slow.test:${hangingPort},fast.test:${honestPort}`, 4000)
         d.start()
-        await sleep(150)
+        // Slow deliveries per attacking tenant, queued first; together more than a whole batch.
+        for (const attacker of others) {
+          await queue(`http://slow.test:${hangingPort}/h`, deliveries, attacker.orgId)
+          if (staggerMs) await sleep(staggerMs)
+        }
+        await sleep(300)
         // The victim's delivery arrives while the slow ones are in flight.
         const started = Date.now()
         const mine = await queue(`http://fast.test:${honestPort}/victim`, 1, victim.orgId)

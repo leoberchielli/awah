@@ -1,5 +1,6 @@
 import type { Database } from '@awah/db'
 import { exponentialBackoff } from '../lib/backoff'
+import { shareOf } from '../lib/fair-claim'
 import type { RiskDecision, RiskEngine } from '../risk/engine'
 import type { ManagerLogger, SessionManager } from '../sessions/manager'
 import { annotate, withSpan } from '../telemetry/tracing'
@@ -36,11 +37,13 @@ export interface DispatcherDeps {
   /** Ceiling on simultaneous sends on this node, across all sessions. */
   maxConcurrent: number
   /**
-   * Most sends one organization (and one session) may have in flight here.
-   * Below that, each organization with work gets an equal share of the slots,
-   * minus one kept free for whoever arrives next — see `ClaimFairness`.
+   * Share of the slots one organization may hold, across replicas (0.2 =
+   * a fifth), and share kept for organizations with nothing in flight.
+   * See `pickFair`.
    */
-  maxPerOrg?: number
+  orgShare?: number
+  reserveShare?: number
+  /** Most sends one session may have in flight, across replicas. */
   maxPerSession?: number
   /** A send stuck in 'sending' past this came from a process that died. */
   stuckAfterMs: number
@@ -51,6 +54,9 @@ export interface DispatcherDeps {
   /** Size ceiling and SSRF policy for media fetched from a URL at send time. */
   media: MediaFetchOptions
 }
+
+/** Same defaults as OUTBOX_ORG_SHARE and OUTBOX_RESERVE_SHARE. */
+const DEFAULT_SHARE = 0.2
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -71,8 +77,10 @@ export class OutboxDispatcher {
   private stopped = true
   private claiming = false
   private ticksSinceRecovery = 0
-  /** Deliveries in flight, by outbox id, with whose they are. */
-  private readonly inFlight = new Map<string, { orgId: string; sessionId: string }>()
+  /** Deliveries in flight on this node, by outbox id. */
+  private readonly inFlight = new Set<string>()
+  private kickTimer: NodeJS.Timeout | null = null
+  private kickAgain = false
 
   constructor(private readonly deps: DispatcherDeps) {}
 
@@ -88,6 +96,10 @@ export class OutboxDispatcher {
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = null
+    }
+    if (this.kickTimer) {
+      clearTimeout(this.kickTimer)
+      this.kickTimer = null
     }
 
     const limit = Date.now() + timeoutMs
@@ -129,38 +141,56 @@ export class OutboxDispatcher {
       const sessionIds = this.deps.sessions.activeSessionIds()
       if (sessionIds.length === 0) return
 
-      const busyOrgs: Record<string, number> = {}
-      const busySessions: Record<string, number> = {}
-      for (const { orgId, sessionId } of this.inFlight.values()) {
-        busyOrgs[orgId] = (busyOrgs[orgId] ?? 0) + 1
-        busySessions[sessionId] = (busySessions[sessionId] ?? 0) + 1
-      }
+      const capacity = this.deps.maxConcurrent
+      const reserveShare = this.deps.reserveShare ?? DEFAULT_SHARE
       const jobs = await claimOutbox(
         this.deps.db,
         sessionIds,
         Math.min(this.deps.batchSize, capability),
         {
-          capacity: this.deps.maxConcurrent,
-          busyOrgs,
-          busySessions,
-          perOrgMax: this.deps.maxPerOrg ?? this.deps.maxConcurrent,
-          perSessionMax: this.deps.maxPerSession ?? this.deps.maxConcurrent,
+          capacity,
+          localInFlight: this.inFlight.size,
+          reserve: reserveShare === 0 ? 0 : shareOf(capacity, reserveShare),
+          perOrgMax: shareOf(capacity, this.deps.orgShare ?? DEFAULT_SHARE),
+          perSessionMax: this.deps.maxPerSession ?? capacity,
+          stuckAfterMs: this.deps.stuckAfterMs,
         },
       )
 
       for (const job of jobs) {
-        this.inFlight.set(job.id, { orgId: job.orgId, sessionId: job.sessionId })
+        this.inFlight.add(job.id)
         void this.deliver(job)
           .catch((error) => {
             this.deps.logger.error({ err: error, outboxId: job.id }, 'delivery threw')
           })
-          .finally(() => this.inFlight.delete(job.id))
+          .finally(() => {
+            this.inFlight.delete(job.id)
+            // A freed slot is offered again right away, not at the next poll.
+            this.kick()
+          })
       }
     } catch (error) {
       this.deps.logger.error({ err: error }, 'scheduler cycle failed')
     } finally {
       this.claiming = false
+      if (this.kickAgain) {
+        this.kickAgain = false
+        this.kick()
+      }
     }
+  }
+
+  private kick(): void {
+    if (this.stopped) return
+    if (this.claiming) {
+      this.kickAgain = true
+      return
+    }
+    if (this.kickTimer) return
+    this.kickTimer = setTimeout(() => {
+      this.kickTimer = null
+      void this.tick()
+    }, 0)
   }
 
   private async deliver(job: ClaimedJob): Promise<void> {

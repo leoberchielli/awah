@@ -1,6 +1,8 @@
 import { type Database, sql } from '@awah/db'
 import { exponentialBackoff } from '../lib/backoff'
 import { AppError } from '../lib/errors'
+import { pickFair, shareOf } from '../lib/fair-claim'
+import { markServed, servedAt } from '../lib/fair-turns'
 import { safeFetch, type TargetPolicy } from '../lib/net-guard'
 import type { ManagerLogger } from '../sessions/manager'
 import { openWebhookSecret } from './secret'
@@ -46,14 +48,18 @@ export interface WebhookDispatcherDeps {
   /** Injected in tests. Defaults to the system resolver. */
   resolve?: (hostname: string) => Promise<string[]>
   /**
-   * Absolute ceiling on one organization's deliveries in flight on this node.
-   * Below it, the slots are shared equally among the organizations with work,
-   * minus one kept free — see `claim`.
+   * Share of the slots one organization may hold, across replicas (0.2 = a
+   * fifth of the batch, rounded up), and share kept for organizations with
+   * nothing in flight. See `pickFair`.
    */
-  perOrgInFlight?: number
+  orgShare?: number
+  reserveShare?: number
   /** Outcome and duration of each attempt, for metrics. */
   observeDelivery?: (outcome: 'delivered' | 'retrying' | 'dead', seconds: number) => void
 }
+
+/** Same defaults as WEBHOOK_ORG_SHARE and WEBHOOK_RESERVE_SHARE. */
+const DEFAULT_SHARE = 0.2
 
 interface PendingDelivery {
   id: string
@@ -77,9 +83,11 @@ export class WebhookDispatcher {
   private timer: NodeJS.Timeout | null = null
   private stopped = true
   private ticking = false
-  /** Deliveries under way on this node, by id, with their organization. */
-  private readonly inFlight = new Map<string, string>()
+  /** Deliveries under way on this node. */
+  private readonly inFlight = new Set<string>()
   private readonly running = new Set<Promise<void>>()
+  private kickTimer: NodeJS.Timeout | null = null
+  private kickAgain = false
 
   constructor(private readonly deps: WebhookDispatcherDeps) {}
 
@@ -95,11 +103,30 @@ export class WebhookDispatcher {
       clearTimeout(this.timer)
       this.timer = null
     }
+    if (this.kickTimer) {
+      clearTimeout(this.kickTimer)
+      this.kickTimer = null
+    }
     await Promise.allSettled([...this.running])
   }
 
-  private get perOrgInFlight(): number {
-    return this.deps.perOrgInFlight ?? this.deps.batchSize
+  /** A freed slot is offered again right away, not at the next poll. */
+  private kick(): void {
+    if (this.stopped) return
+    if (this.ticking) {
+      this.kickAgain = true
+      return
+    }
+    if (this.kickTimer) return
+    this.kickTimer = setTimeout(() => {
+      this.kickTimer = null
+      void this.tick()
+    }, 0)
+  }
+
+  /** A 'delivering' claim older than this came from a node that died. */
+  private get staleAfterMs(): number {
+    return this.deps.requestTimeoutMs * 3 + 30_000
   }
 
   private scheduleNext(): void {
@@ -124,12 +151,13 @@ export class WebhookDispatcher {
       if (free <= 0) return
       const pending = await this.claim(free)
       for (const delivery of pending) {
-        this.inFlight.set(delivery.id, delivery.orgId)
+        this.inFlight.add(delivery.id)
         const run: Promise<void> = this.deliver(delivery)
           .catch((error) => this.deps.logger.error({ err: error }, 'webhook delivery failed'))
           .finally(() => {
             this.inFlight.delete(delivery.id)
             this.running.delete(run)
+            this.kick()
           })
         this.running.add(run)
       }
@@ -137,65 +165,103 @@ export class WebhookDispatcher {
       this.deps.logger.error({ err: error }, 'webhook cycle failed')
     } finally {
       this.ticking = false
+      if (this.kickAgain) {
+        this.kickAgain = false
+        this.kick()
+      }
     }
   }
 
   /**
-   * Same strategy as the outbox: the conditional UPDATE is what guarantees exclusivity.
-   *
-   * Taken in turns across organizations — each one's oldest first, then each
-   * one's second — and never more than an organization's share: the batch
-   * minus one, split equally among the organizations with work waiting or in
-   * flight. The one left over is always free for an organization that has
-   * nothing in flight yet. Half the batch per organization, as before, let two
-   * tenants with hanging receivers hold every slot between them.
+   * Same strategy as the outbox: the conditional UPDATE is what guarantees
+   * exclusivity, and `pickFair` decides which deliveries are taken — a fixed
+   * ceiling per organization, a reserve for organizations with nothing in
+   * flight, the organization served longest ago first. In flight is read from
+   * the database ('delivering' with a recent claim), so it counts every
+   * replica, under an advisory lock so two replicas never fill one share twice.
    */
   private async claim(free: number): Promise<PendingDelivery[]> {
-    const cap = this.perOrgInFlight
-    const busy: Record<string, number> = {}
-    for (const orgId of this.inFlight.values()) busy[orgId] = (busy[orgId] ?? 0) + 1
-    const result = await this.deps.db.execute(sql`
-      WITH due_orgs AS (
-        SELECT DISTINCT d.org_id
-        FROM webhook_deliveries d
-        JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
-        WHERE d.status IN ('pending', 'retrying') AND d.available_at <= now()
-      ),
-      busy AS (
-        SELECT key AS org_id, value::int AS n FROM jsonb_each_text(${JSON.stringify(busy)}::jsonb)
-      ),
-      share AS (
-        SELECT LEAST(${cap}, GREATEST(1, (${this.deps.batchSize} - 1) / GREATEST(1, count(*))))::int AS n
-        FROM (SELECT org_id::text FROM due_orgs UNION SELECT org_id FROM busy) orgs
-      ),
-      ranked AS (
-        SELECT x.id, x.created_at, x.turn
-        FROM due_orgs o
-        CROSS JOIN LATERAL (
-          SELECT d.id, d.created_at, row_number() OVER (ORDER BY d.created_at) AS turn
+    const capacity = this.deps.batchSize
+    const perOrgMax = shareOf(capacity, this.deps.orgShare ?? DEFAULT_SHARE)
+    const reserveShare = this.deps.reserveShare ?? DEFAULT_SHARE
+    const reserve = reserveShare === 0 ? 0 : shareOf(capacity, reserveShare)
+    const stale = this.staleAfterMs
+
+    const result = await this.deps.db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended('awah:webhooks:claim', 0))`,
+      )
+
+      // A claim nobody renewed came from a node that died: back to the queue.
+      await tx.execute(sql`
+        UPDATE webhook_deliveries
+        SET status = 'retrying', claimed_at = NULL, available_at = now()
+        WHERE status = 'delivering'
+          AND (claimed_at IS NULL OR claimed_at < now() - (${stale} || ' milliseconds')::interval)
+      `)
+
+      const due = await tx.execute(sql`
+        SELECT id, org_id, created_at FROM (
+          SELECT d.id, d.org_id, d.created_at,
+            row_number() OVER (PARTITION BY d.org_id ORDER BY d.created_at) AS turn
           FROM webhook_deliveries d
           JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
-          WHERE d.org_id = o.org_id
-            AND d.status IN ('pending', 'retrying')
-            AND d.available_at <= now()
-          ORDER BY d.created_at
-          LIMIT GREATEST(0, (SELECT n FROM share) - COALESCE((SELECT b.n FROM busy b WHERE b.org_id = o.org_id::text), 0))
-        ) x
-      ),
-      picked AS (
-        SELECT id FROM ranked ORDER BY turn, created_at LIMIT ${free}
-      )
-      UPDATE webhook_deliveries d
-      SET status = 'delivering', attempts = d.attempts + 1
-      FROM webhooks w
-      WHERE d.webhook_id = w.id
-        AND w.active = true
-        AND d.status IN ('pending', 'retrying')
-        AND d.id IN (SELECT id FROM picked)
-      RETURNING d.id, d.org_id, d.event_type, d.payload, d.attempts, d.max_attempts, w.url, w.secret
-    `)
+          WHERE d.status IN ('pending', 'retrying') AND d.available_at <= now()
+        ) ranked
+        WHERE turn <= ${perOrgMax}
+      `)
+      const candidates = [...due].map((row) => {
+        const r = row as Record<string, unknown>
+        return { id: String(r.id), orgId: String(r.org_id), at: new Date(String(r.created_at)) }
+      })
+      if (candidates.length === 0) return []
 
-    return [...result].map((row) => {
+      const busy = await tx.execute(sql`
+        SELECT org_id, count(*)::int AS n FROM webhook_deliveries
+        WHERE status = 'delivering'
+          AND claimed_at >= now() - (${stale} || ' milliseconds')::interval
+        GROUP BY org_id
+      `)
+      const orgInFlight = new Map<string, number>()
+      for (const row of busy) {
+        const r = row as Record<string, unknown>
+        orgInFlight.set(String(r.org_id), Number(r.n))
+      }
+
+      const picked = pickFair(candidates, {
+        capacity,
+        localInFlight: this.inFlight.size,
+        reserve,
+        perOrgMax,
+        orgInFlight,
+        servedAt: await servedAt(tx, 'webhooks', candidates),
+        limit: free,
+      })
+      if (picked.length === 0) return []
+
+      const claimed = await tx.execute(sql`
+        UPDATE webhook_deliveries d
+        SET status = 'delivering', attempts = d.attempts + 1, claimed_at = now()
+        FROM webhooks w
+        WHERE d.webhook_id = w.id
+          AND w.active = true
+          AND d.status IN ('pending', 'retrying')
+          AND d.id IN (${sql.join(
+            picked.map((c) => sql`${c.id}::uuid`),
+            sql`, `,
+          )})
+        RETURNING d.id, d.org_id, d.event_type, d.payload, d.attempts, d.max_attempts, w.url, w.secret
+      `)
+      const rows = [...claimed]
+      await markServed(
+        tx,
+        'webhooks',
+        rows.map((row) => String((row as Record<string, unknown>).org_id)),
+      )
+      return rows
+    })
+
+    return result.map((row) => {
       const r = row as Record<string, unknown>
       return {
         id: String(r.id),

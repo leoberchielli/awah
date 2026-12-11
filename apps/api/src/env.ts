@@ -211,15 +211,27 @@ const envSchema = z.object({
    * event, so this bounds how much of the dispatcher a single tenant can ask for.
    */
   WEBHOOK_MAX_PER_ORG: z.coerce.number().int().positive().max(1000).default(25),
+  /**
+   * Share of a node's delivery slots (WEBHOOK_BATCH_SIZE) one organization may
+   * hold across replicas, and share kept for organizations with nothing in
+   * flight — the same rules as the send slots. A single-tenant installation
+   * can raise WEBHOOK_ORG_SHARE to 1.
+   */
+  WEBHOOK_ORG_SHARE: z.coerce.number().gt(0).max(1).default(0.2),
+  WEBHOOK_RESERVE_SHARE: z.coerce.number().min(0).lt(1).default(0.2),
 
   /** Concurrent sends per node. Human jitter holds each one for seconds. */
   OUTBOX_MAX_CONCURRENT: z.coerce.number().int().positive().max(1000).default(50),
   /**
-   * Most sends one organization / one session may have in flight on a node.
-   * Below these, the slots are shared equally among the organizations with
-   * work, with one kept free: one tenant cannot hold every send slot.
+   * Share of a node's send slots one organization may hold, counted across
+   * replicas (0.2 = a fifth of OUTBOX_MAX_CONCURRENT, rounded up), and share
+   * kept for organizations with nothing in flight. Together with serving the
+   * organization that waited longest first, no set of tenants keeps a
+   * newcomer waiting while a reserved slot is free.
    */
-  OUTBOX_MAX_INFLIGHT_PER_ORG: z.coerce.number().int().positive().max(1000).default(25),
+  OUTBOX_ORG_SHARE: z.coerce.number().gt(0).max(1).default(0.2),
+  OUTBOX_RESERVE_SHARE: z.coerce.number().min(0).lt(1).default(0.2),
+  /** Most sends one session may have in flight, across replicas. */
   OUTBOX_MAX_INFLIGHT_PER_SESSION: z.coerce.number().int().positive().max(1000).default(10),
 
   // ---- integrations (Chatwoot, Typebot, HTTP) on incoming messages ----

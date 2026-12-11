@@ -227,7 +227,8 @@ export const workersPlugin = fp(
       intervalMs: app.env.OUTBOX_POLL_MS,
       batchSize: app.env.OUTBOX_BATCH_SIZE,
       maxConcurrent: app.env.OUTBOX_MAX_CONCURRENT,
-      maxPerOrg: app.env.OUTBOX_MAX_INFLIGHT_PER_ORG,
+      orgShare: app.env.OUTBOX_ORG_SHARE,
+      reserveShare: app.env.OUTBOX_RESERVE_SHARE,
       maxPerSession: app.env.OUTBOX_MAX_INFLIGHT_PER_SESSION,
       stuckAfterMs: app.env.OUTBOX_STUCK_AFTER_MS,
       media: mediaFetchPolicy(app.env),
@@ -318,6 +319,8 @@ export const workersPlugin = fp(
       batchSize: app.env.WEBHOOK_BATCH_SIZE,
       requestTimeoutMs: app.env.WEBHOOK_TIMEOUT_MS,
       maxAttempts: app.env.WEBHOOK_MAX_ATTEMPTS,
+      orgShare: app.env.WEBHOOK_ORG_SHARE,
+      reserveShare: app.env.WEBHOOK_RESERVE_SHARE,
       targets: targetPolicy(app.env),
       allowTargets: app.env.DEMO_MODE ? [demoSinkUrl(app.env)] : [],
       observeDelivery: (outcome, seconds) => {

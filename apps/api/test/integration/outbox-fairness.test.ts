@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { and, eq, schema, sql } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { buildApp } from '../../src/app'
@@ -14,35 +15,40 @@ const quiet = { info: () => {}, warn: () => {}, error: () => {} }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
- * The retest's case: one tenant queued sends whose media.url never answers.
- * The download runs inside the send slot and the claim had no share per
- * tenant, so sixty of them held all fifty slots and another tenant's text
- * waited about thirty seconds.
+ * The retests' cases: tenants whose media.url never answers hold send slots
+ * until the download deadline. A share computed only for new claims let
+ * tenants arriving one after another (25 + 24 + 1), or many small ones, take
+ * every slot; another tenant's text waited 11–28 s.
  */
 describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
   let app: FastifyInstance
-  let attacker: SeededOrg
-  let victim: SeededOrg
-  const attackerSessions: string[] = []
-  let victimSession: string
+  let second: FastifyInstance
+  const orgs: SeededOrg[] = []
 
   beforeAll(async () => {
     app = await buildApp(loadEnv())
     await app.ready()
-    attacker = await seedOrg(app.db)
-    victim = await seedOrg(app.db)
-    for (let i = 0; i < 6; i++) attackerSessions.push(await createSession(app.db, attacker.orgId))
-    victimSession = await createSession(app.db, victim.orgId)
+    // A second instance against the same database and Redis: another replica.
+    second = await buildApp(loadEnv())
+    await second.ready()
   })
 
   afterAll(async () => {
-    await attacker?.cleanup()
-    await victim?.cleanup()
+    for (const org of orgs) await org.cleanup()
+    await second?.close()
     await app?.close()
   })
 
-  it("a tenant whose media never downloads does not hold the other tenant's text", async () => {
-    const sentAt = new Map<string, number>()
+  const hanging = ((_url: string | URL, init?: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    })) as unknown as typeof fetch
+
+  function dispatcherOn(
+    db: FastifyInstance['db'],
+    sessions: () => string[],
+    sentAt: Map<string, number>,
+  ) {
     const adapter = {
       isReady: () => true,
       sendPresence: async () => {},
@@ -51,17 +57,11 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
         return { engineMessageId: `E-${randomUUID()}`, timestamp: new Date() }
       },
     }
-    // A media.url that accepts and never answers, until the deadline aborts it.
-    const hanging = ((_url: string | URL, init?: RequestInit) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
-      })) as unknown as typeof fetch
-
-    const dispatcher = new OutboxDispatcher({
-      db: app.db,
+    return new OutboxDispatcher({
+      db,
       sessions: {
         adapterFor: () => adapter,
-        activeSessionIds: () => [...attackerSessions, victimSession],
+        activeSessionIds: sessions,
       } as unknown as SessionManager,
       risk: {
         evaluate: async () => ({
@@ -80,10 +80,11 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
         recordSent: async () => {},
       } as unknown as RiskEngine,
       logger: quiet,
-      intervalMs: 20,
+      intervalMs: 50,
       batchSize: 25,
       maxConcurrent: 50,
-      maxPerOrg: 25,
+      orgShare: 0.2,
+      reserveShare: 0.2,
       maxPerSession: 10,
       stuckAfterMs: 120_000,
       onDelivered: async () => {},
@@ -91,17 +92,25 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
       onRiskDecision: async () => {},
       media: {
         maxBytes: 1024 * 1024,
-        timeoutMs: 8000,
+        timeoutMs: 10_000,
         fetchImpl: hanging,
         resolve: async () => ['93.184.216.34'],
       },
     })
+  }
 
-    const outbox = new OutboxRepository(app.db, attacker.orgId)
-    for (let i = 0; i < 60; i++) {
+  /** An organization with `items` hanging media sends, spread over enough sessions. */
+  async function attacker(db: FastifyInstance['db'], items: number, sessions: string[]) {
+    const org = await seedOrg(db)
+    orgs.push(org)
+    const own: string[] = []
+    for (let i = 0; i < Math.ceil(items / 10); i++) own.push(await createSession(db, org.orgId))
+    sessions.push(...own)
+    const outbox = new OutboxRepository(db, org.orgId)
+    for (let i = 0; i < items; i++) {
       await outbox.enqueue({
-        sessionId: attackerSessions[i % attackerSessions.length] as string,
-        chatId: `55119000${String(i).padStart(5, '0')}@s.whatsapp.net`,
+        sessionId: own[i % own.length] as string,
+        chatId: `5511${String(orgs.length).padStart(3, '0')}${String(i).padStart(5, '0')}@s.whatsapp.net`,
         clientMessageId: randomUUID(),
         type: 'image',
         payload: {
@@ -112,26 +121,84 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
         },
       })
     }
+    return org
+  }
 
-    dispatcher.start()
-    // Let the attacker's sends take their slots first.
-    await sleep(500)
-
-    const victimChat = '5511988880000@s.whatsapp.net'
+  async function victimWait(
+    db: FastifyInstance['db'],
+    sessions: string[],
+    sentAt: Map<string, number>,
+  ) {
+    const victim = await seedOrg(db)
+    orgs.push(victim)
+    const session = await createSession(db, victim.orgId)
+    sessions.push(session)
+    const chat = `5511988${randomUUID().slice(0, 6).replace(/\D/g, '7')}@s.whatsapp.net`
     const queuedAt = Date.now()
-    await new OutboxRepository(app.db, victim.orgId).enqueue({
-      sessionId: victimSession,
-      chatId: victimChat,
+    await new OutboxRepository(db, victim.orgId).enqueue({
+      sessionId: session,
+      chatId: chat,
       clientMessageId: randomUUID(),
       type: 'text',
       payload: { content: { kind: 'text', text: 'oi' } },
     })
-    while (!sentAt.has(victimChat) && Date.now() - queuedAt < 6000) await sleep(20)
-    await dispatcher.stop(10_000)
+    while (!sentAt.has(chat) && Date.now() - queuedAt < 5000) await sleep(20)
+    return (sentAt.get(chat) ?? Number.POSITIVE_INFINITY) - queuedAt
+  }
 
-    expect(sentAt.has(victimChat)).toBe(true)
-    expect((sentAt.get(victimChat) ?? Number.POSITIVE_INFINITY) - queuedAt).toBeLessThan(2000)
-  }, 30_000)
+  it.each([
+    { label: 'one tenant with 60', tenants: [60], staggerMs: 0 },
+    { label: 'three tenants arriving one after another', tenants: [60, 60, 60], staggerMs: 600 },
+    { label: '25 tenants with 2 each', tenants: Array.from({ length: 25 }, () => 2), staggerMs: 0 },
+  ])(
+    "$label: another tenant's text goes out within a cycle",
+    async ({ tenants, staggerMs }) => {
+      const sentAt = new Map<string, number>()
+      const sessions: string[] = []
+      const dispatcher = dispatcherOn(app.db, () => sessions, sentAt)
+      dispatcher.start()
+      for (const items of tenants) {
+        await attacker(app.db, items, sessions)
+        if (staggerMs) await sleep(staggerMs)
+      }
+      await sleep(600)
+      const waited = await victimWait(app.db, sessions, sentAt)
+      await dispatcher.stop(12_000)
+      expect(waited).toBeLessThan(1000)
+    },
+    60_000,
+  )
+
+  /**
+   * Two replicas: what is in flight is read from the database, so one
+   * organization's ceiling is the same across both, and a newcomer still finds
+   * a slot on either.
+   */
+  it('holds across two replicas against the same database', async () => {
+    const sentAt = new Map<string, number>()
+    const sessions: string[] = []
+    const one = dispatcherOn(app.db, () => sessions, sentAt)
+    const two = dispatcherOn(second.db, () => sessions, sentAt)
+    one.start()
+    two.start()
+    const org = await attacker(app.db, 60, sessions)
+    await sleep(800)
+    const [busy] = await app.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(schema.outboxMessages)
+      .where(
+        and(
+          eq(schema.outboxMessages.orgId, org.orgId),
+          eq(schema.outboxMessages.status, 'sending'),
+        ),
+      )
+    const waited = await victimWait(second.db, sessions, sentAt)
+    await one.stop(12_000)
+    await two.stop(12_000)
+    // A fifth of one node's 50 slots, across both replicas together.
+    expect(busy?.n).toBe(10)
+    expect(waited).toBeLessThan(1000)
+  }, 60_000)
 })
 
 /**
