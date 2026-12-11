@@ -46,9 +46,9 @@ export interface WebhookDispatcherDeps {
   /** Injected in tests. Defaults to the system resolver. */
   resolve?: (hostname: string) => Promise<string[]>
   /**
-   * Most deliveries one organization may have in flight at once, on this node.
-   * Defaults to half the batch: a tenant whose receivers hang holds at most
-   * that, and the rest stays free for everyone else.
+   * Absolute ceiling on one organization's deliveries in flight on this node.
+   * Below it, the slots are shared equally among the organizations with work,
+   * minus one kept free — see `claim`.
    */
   perOrgInFlight?: number
   /** Outcome and duration of each attempt, for metrics. */
@@ -99,7 +99,7 @@ export class WebhookDispatcher {
   }
 
   private get perOrgInFlight(): number {
-    return this.deps.perOrgInFlight ?? Math.max(1, Math.ceil(this.deps.batchSize / 2))
+    return this.deps.perOrgInFlight ?? this.deps.batchSize
   }
 
   private scheduleNext(): void {
@@ -144,9 +144,11 @@ export class WebhookDispatcher {
    * Same strategy as the outbox: the conditional UPDATE is what guarantees exclusivity.
    *
    * Taken in turns across organizations — each one's oldest first, then each
-   * one's second — and never more than an organization's remaining room. The
-   * plain oldest-first order let one tenant with many deliveries fill every
-   * slot ahead of everyone else.
+   * one's second — and never more than an organization's share: the batch
+   * minus one, split equally among the organizations with work waiting or in
+   * flight. The one left over is always free for an organization that has
+   * nothing in flight yet. Half the batch per organization, as before, let two
+   * tenants with hanging receivers hold every slot between them.
    */
   private async claim(free: number): Promise<PendingDelivery[]> {
     const cap = this.perOrgInFlight
@@ -159,6 +161,13 @@ export class WebhookDispatcher {
         JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
         WHERE d.status IN ('pending', 'retrying') AND d.available_at <= now()
       ),
+      busy AS (
+        SELECT key AS org_id, value::int AS n FROM jsonb_each_text(${JSON.stringify(busy)}::jsonb)
+      ),
+      share AS (
+        SELECT LEAST(${cap}, GREATEST(1, (${this.deps.batchSize} - 1) / GREATEST(1, count(*))))::int AS n
+        FROM (SELECT org_id::text FROM due_orgs UNION SELECT org_id FROM busy) orgs
+      ),
       ranked AS (
         SELECT x.id, x.created_at, x.turn
         FROM due_orgs o
@@ -170,7 +179,7 @@ export class WebhookDispatcher {
             AND d.status IN ('pending', 'retrying')
             AND d.available_at <= now()
           ORDER BY d.created_at
-          LIMIT GREATEST(0, ${cap} - COALESCE((${JSON.stringify(busy)}::jsonb ->> o.org_id::text)::int, 0))
+          LIMIT GREATEST(0, (SELECT n FROM share) - COALESCE((SELECT b.n FROM busy b WHERE b.org_id = o.org_id::text), 0))
         ) x
       ),
       picked AS (

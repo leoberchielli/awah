@@ -161,46 +161,56 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
    * every cycle, and the oldest-first claim gave it every slot: another
    * tenant's delivery waited out the whole timeout behind it.
    */
-  it("a tenant's hanging receivers do not delay another tenant past a cycle", async () => {
-    const hanging: Server = createTcpServer((socket) => {
-      socket.on('error', () => {})
-    })
-    await new Promise<void>((resolve) => hanging.listen(0, '127.0.0.1', resolve))
-    const hangingPort = (hanging.address() as AddressInfo).port
-    const honest = createHttpServer((_request, response) => response.end('ok'))
-    await new Promise<void>((resolve) => honest.listen(0, '127.0.0.1', resolve))
-    const honestPort = (honest.address() as AddressInfo).port
+  it.each([1, 2, 3])(
+    "%i tenants' hanging receivers do not delay another tenant past a cycle",
+    async (attackers) => {
+      const hanging: Server = createTcpServer((socket) => {
+        socket.on('error', () => {})
+      })
+      await new Promise<void>((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+      const hangingPort = (hanging.address() as AddressInfo).port
+      const honest = createHttpServer((_request, response) => response.end('ok'))
+      await new Promise<void>((resolve) => honest.listen(0, '127.0.0.1', resolve))
+      const honestPort = (honest.address() as AddressInfo).port
 
-    const victim = await seedOrg(app.db)
-    try {
-      // Thirty slow deliveries queued first, more than a whole batch.
-      for (let i = 0; i < 6; i++) await queue(`http://slow.test:${hangingPort}/h${i}`, 5)
-      const d = dispatcher(`slow.test:${hangingPort},fast.test:${honestPort}`, 4000)
-      d.start()
-      await sleep(150)
-      // The victim's delivery arrives while the slow ones are in flight.
-      const started = Date.now()
-      const mine = await queue(`http://fast.test:${honestPort}/victim`, 1, victim.orgId)
-      let waited = 0
-      for (let i = 0; i < 200; i++) {
-        if ((await statuses(mine)).every((s) => s === 'delivered')) {
-          waited = Date.now() - started
-          break
+      const victim = await seedOrg(app.db)
+      const others = await Promise.all(Array.from({ length: attackers }, () => seedOrg(app.db)))
+      try {
+        // Thirty slow deliveries per attacking tenant, queued first: more than a whole batch.
+        for (const attacker of others) {
+          for (let i = 0; i < 6; i++) {
+            await queue(`http://slow.test:${hangingPort}/h${i}`, 5, attacker.orgId)
+          }
         }
-        await sleep(20)
-      }
-      hanging.close()
-      await d.stop()
-      honest.closeAllConnections()
-      honest.close()
+        const d = dispatcher(`slow.test:${hangingPort},fast.test:${honestPort}`, 4000)
+        d.start()
+        await sleep(150)
+        // The victim's delivery arrives while the slow ones are in flight.
+        const started = Date.now()
+        const mine = await queue(`http://fast.test:${honestPort}/victim`, 1, victim.orgId)
+        let waited = 0
+        for (let i = 0; i < 200; i++) {
+          if ((await statuses(mine)).every((s) => s === 'delivered')) {
+            waited = Date.now() - started
+            break
+          }
+          await sleep(20)
+        }
+        hanging.close()
+        await d.stop()
+        honest.closeAllConnections()
+        honest.close()
 
-      expect(await statuses(mine)).toEqual(['delivered'])
-      // A cycle is 20 ms here; the slow receivers hold their attempts for 4 s.
-      expect(waited).toBeLessThan(1000)
-    } finally {
-      await victim.cleanup()
-    }
-  }, 30_000)
+        expect(await statuses(mine)).toEqual(['delivered'])
+        // A cycle is 20 ms here; the slow receivers hold their attempts for 4 s.
+        expect(waited).toBeLessThan(1000)
+      } finally {
+        await victim.cleanup()
+        for (const attacker of others) await attacker.cleanup()
+      }
+    },
+    30_000,
+  )
 })
 
 /** Each subscription is a delivery per event: one tenant cannot ask for an unbounded share. */

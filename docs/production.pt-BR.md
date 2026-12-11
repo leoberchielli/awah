@@ -244,6 +244,7 @@ instalações.
 | `OUTBOX_MAX_INFLIGHT_PER_ORG` | 25 | Envios de uma organização em andamento |
 | `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios de uma sessão em andamento |
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio; ocupa uma vaga, por isso é curto |
+| `WEBHOOK_BATCH_SIZE` | 20 | Entregas de webhook em andamento no nó, divididas como as vagas de envio |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
 
 ## O que monitorar

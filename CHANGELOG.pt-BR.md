@@ -269,8 +269,9 @@ réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
 - Destinos hostis: status inválido, upgrade ou silêncio viram erro comum; o
   corpo é lido por um leitor único com teto, em blocos de 64 KiB; resposta
   abandonada devolve o socket.
-- O despachante de webhooks divide as vagas entre organizações (no máximo
-  metade do lote em voo por organização) e não espera mais o lote inteiro;
+- O despachante de webhooks divide as vagas entre organizações (parte igual
+  do lote menos uma, e sempre sobra vaga para quem chega) e não espera mais o
+  lote inteiro;
   `WEBHOOK_MAX_PER_ORG` (padrão 25) limita as assinaturas por organização.
 - Vagas de envio divididas entre organizações (`OUTBOX_MAX_INFLIGHT_PER_ORG`,
   `OUTBOX_MAX_INFLIGHT_PER_SESSION`); download de `media.url` com prazo próprio

@@ -244,6 +244,7 @@ what a single tenant takes on one node; the defaults suit most installations.
 | `OUTBOX_MAX_INFLIGHT_PER_ORG` | 25 | Sends one organization may have in flight |
 | `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends one session may have in flight |
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time; it holds a send slot, so it is short |
+| `WEBHOOK_BATCH_SIZE` | 20 | Webhook deliveries in flight on the node, shared the same way as the send slots |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
 
 ## What to monitor
