@@ -213,3 +213,35 @@ describe('redirects', () => {
     expect(requested).toEqual(['https://my-flow.example.com/awah'])
   })
 })
+
+/**
+ * A body cut short used to be swallowed into an empty string: the call came
+ * back as a 200 with no replies, and the conversation silently got nothing.
+ */
+describe('an answer cut short', () => {
+  const cutShort = (body: ReadableStream<Uint8Array>) =>
+    new HttpConnector(CONFIG, {
+      fetch: vi.fn(async () => new Response(body, { status: 200 })) as unknown as typeof fetch,
+      resolve: publicDns,
+    })
+
+  it('is a failure when the connection drops mid-body', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"repl'))
+        controller.error(new Error('socket hang up'))
+      },
+    })
+    await expect(cutShort(body).send(TEST_EVENT)).rejects.toThrow('socket hang up')
+  })
+
+  it('is a failure when the body passes the ceiling', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024 + 1))
+        controller.close()
+      },
+    })
+    await expect(cutShort(body).send(TEST_EVENT)).rejects.toThrow('larger than')
+  })
+})

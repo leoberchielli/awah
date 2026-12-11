@@ -1,4 +1,9 @@
-import { type OutboundOptions, safeFetch } from '../../lib/net-guard'
+import {
+  MAX_ANSWER_BYTES,
+  type OutboundOptions,
+  readBodyCapped,
+  safeFetch,
+} from '../../lib/net-guard'
 import { sign } from '../../webhooks/signature'
 import type { HttpConfig } from '../config'
 
@@ -104,13 +109,20 @@ export class HttpConnector {
           fetchImpl: this.options.fetch,
           allowPrivate: this.options.allowPrivate,
           allowlist: this.options.allowlist,
-          maxBytes: 1024 * 1024,
+          maxBytes: MAX_ANSWER_BYTES,
           resolve: this.options.resolve,
         },
       )
 
       const durationMs = Date.now() - startedAt
-      const text = await response.text().catch(() => '')
+      /*
+       * A body cut short — the ceiling, a reset, the deadline — is a failed
+       * call, not a 200 with nothing in it: the error goes up as it is.
+       */
+      const text = response.ok
+        ? (await readBodyCapped(response, MAX_ANSWER_BYTES)).toString('utf8')
+        : ''
+      if (!response.ok) await response.body?.cancel().catch(() => undefined)
 
       if (!response.ok) {
         throw new HttpConnectorError(
