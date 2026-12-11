@@ -65,6 +65,8 @@ interface RunningSession {
   timer: NodeJS.Timeout | null
   /** Periodic renewal of ownership. */
   leaseTimer: NodeJS.Timeout | null
+  /** Last moment the lease was known to be ours: acquired or renewed. */
+  leaseConfirmedAt: number
   /** Stops automatic reconnection from reviving a session we told to stop. */
   stopping: boolean
   qrAnnounced: boolean
@@ -335,6 +337,7 @@ export class SessionManager {
       attempts: 0,
       timer: null,
       leaseTimer: null,
+      leaseConfirmedAt: Date.now(),
       stopping: false,
       qrAnnounced: false,
       clearAuth,
@@ -390,11 +393,24 @@ export class SessionManager {
    * knock each other down.
    */
   private async renewLease(orgId: string, sessionId: string): Promise<void> {
+    const current = this.running.get(sessionId)
     try {
-      if (await this.deps.lease.renew(sessionId)) return
+      if (await this.deps.lease.renew(sessionId)) {
+        if (current) current.leaseConfirmedAt = Date.now()
+        return
+      }
     } catch (error) {
       this.deps.logger.error({ err: error, sessionId }, 'failed to renew ownership')
-      return
+      /*
+       * Fail closed. Redis being unreachable does not stop the lease from
+       * expiring there, and once it expires the failover scanner of another
+       * node may open a second socket on the same auth state. Keep going only
+       * while the lease is certainly still ours: one renewal interval short of
+       * the TTL, the socket goes down.
+       */
+      const confirmedAt = current?.leaseConfirmedAt ?? 0
+      const safeUntil = confirmedAt + this.deps.lease.ttl - this.leaseRenewMs
+      if (Date.now() < safeUntil) return
     }
 
     this.deps.logger.warn({ sessionId }, 'ownership lost, releasing session')
@@ -424,7 +440,11 @@ export class SessionManager {
     if (entry?.leaseTimer) clearInterval(entry.leaseTimer)
 
     await this.deps.commands.unclaim(sessionId)
-    await this.deps.lease.release(sessionId)
+    // Best effort: with Redis down the lease expires on its own anyway, and a
+    // failure here must not keep the socket below from closing.
+    await this.deps.lease.release(sessionId).catch((error) => {
+      this.deps.logger.warn({ err: error, sessionId }, 'failed to release ownership')
+    })
   }
 
   /** Runs a command that arrived from another replica. */
