@@ -1,6 +1,7 @@
 import { type Database, sql } from '@awah/db'
 import { exponentialBackoff } from '../lib/backoff'
-import { assertPublicTarget } from '../lib/net-guard'
+import { AppError } from '../lib/errors'
+import { guardedFetch } from '../lib/net-guard'
 import type { ManagerLogger } from '../sessions/manager'
 import { SIGNATURE_HEADER, sign, TIMESTAMP_HEADER } from './signature'
 
@@ -38,6 +39,8 @@ export interface WebhookDispatcherDeps {
    * to demonstrate.
    */
   allowTargets?: readonly string[]
+  /** Injected in tests. Defaults to the system resolver. */
+  resolve?: (hostname: string) => Promise<string[]>
   /** Outcome and duration of each attempt, for metrics. */
   observeDelivery?: (outcome: 'delivered' | 'retrying' | 'dead', seconds: number) => void
 }
@@ -146,42 +149,29 @@ export class WebhookDispatcher {
     const startedAt = Date.now()
     const elapsed = () => (Date.now() - startedAt) / 1000
 
-    if (!this.deps.allowPrivateTargets && !this.deps.allowTargets?.includes(delivery.url)) {
-      try {
-        await assertPublicTarget(delivery.url, { allowPrivate: false })
-      } catch (error) {
-        /*
-         * Straight to the dead queue rather than retried: the address will not
-         * become public on the fourth attempt, and each attempt is a request
-         * this server makes into its own network.
-         */
-        await this.markFailed(
-          delivery,
-          error instanceof Error ? error.message : 'refused destination',
-          null,
-          null,
-          true,
-        )
-        this.deps.observeDelivery?.('dead', elapsed())
-        return
-      }
-    }
+    const allowPrivate =
+      this.deps.allowPrivateTargets || Boolean(this.deps.allowTargets?.includes(delivery.url))
 
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), this.deps.requestTimeoutMs)
 
     try {
-      const response = await fetch(delivery.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          [SIGNATURE_HEADER]: sign(body, delivery.secret, timestamp),
-          [TIMESTAMP_HEADER]: String(timestamp),
-          'user-agent': 'awah-webhooks/1',
+      // Checked here, at every attempt and on every redirect hop.
+      const response = await guardedFetch(
+        delivery.url,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [SIGNATURE_HEADER]: sign(body, delivery.secret, timestamp),
+            [TIMESTAMP_HEADER]: String(timestamp),
+            'user-agent': 'awah-webhooks/1',
+          },
+          body,
+          signal: controller.signal,
         },
-        body,
-        signal: controller.signal,
-      })
+        { allowPrivate, resolve: this.deps.resolve },
+      )
 
       if (response.ok) {
         await this.markDelivered(delivery.id, response.status)
@@ -209,6 +199,18 @@ export class WebhookDispatcher {
       )
       this.deps.observeDelivery?.(outcome, elapsed())
     } catch (error) {
+      /*
+       * A refused destination goes straight to the dead queue rather than
+       * being retried: the address will not become public on the fourth
+       * attempt, and each attempt is a request this server makes into its own
+       * network.
+       */
+      if (error instanceof AppError) {
+        await this.markFailed(delivery, error.message, null, null, true)
+        this.deps.observeDelivery?.('dead', elapsed())
+        return
+      }
+
       const message =
         error instanceof Error && error.name === 'AbortError'
           ? `tempo esgotado após ${this.deps.requestTimeoutMs}ms`

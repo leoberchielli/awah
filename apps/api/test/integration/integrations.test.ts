@@ -10,6 +10,9 @@ import { IntegrationDispatcher } from '../../src/integrations/dispatcher'
 import { findLink } from '../../src/integrations/links'
 import { type SeededOrg, seedOrg } from './helpers'
 
+/** Every test host resolves to a public address, so the outbound guard lets it through. */
+const publicDns = async () => ['93.184.216.34']
+
 const hasInfra = Boolean(process.env.DATABASE_URL && process.env.REDIS_URL)
 
 const CHAT_ID = '5511988887777@s.whatsapp.net'
@@ -57,7 +60,9 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
       encryptionKey,
       logger: { info: () => {}, warn: () => {}, error: () => {} },
       maxAttempts: 5,
-      chatwootFactory: (config) => new ChatwootClient(config, { fetch: fetchImpl }),
+      allowPrivateTargets: false,
+      chatwootFactory: (config) =>
+        new ChatwootClient(config, { fetch: fetchImpl, resolve: publicDns }),
     })
   }
 

@@ -10,6 +10,9 @@ import { findLink } from '../../src/integrations/links'
 import { TypebotClient } from '../../src/integrations/typebot/client'
 import { type SeededOrg, seedOrg } from './helpers'
 
+/** Every test host resolves to a public address, so the outbound guard lets it through. */
+const publicDns = async () => ['93.184.216.34']
+
 const hasInfra = Boolean(process.env.DATABASE_URL && process.env.REDIS_URL)
 
 const CHAT_ID = '5511977776666@s.whatsapp.net'
@@ -52,7 +55,9 @@ describe.skipIf(!hasInfra)('Typebot flow', () => {
       encryptionKey,
       logger: { info: () => {}, warn: () => {}, error: () => {} },
       maxAttempts: 5,
-      typebotFactory: (config) => new TypebotClient(config, { fetch: fetchImpl }),
+      allowPrivateTargets: false,
+      typebotFactory: (config) =>
+        new TypebotClient(config, { fetch: fetchImpl, resolve: publicDns }),
     })
   }
 

@@ -8,6 +8,7 @@ import { ChatwootClient, ChatwootError } from '../../integrations/chatwoot/clien
 import {
   type AnyIntegrationConfig,
   type ChatwootConfig,
+  chatwootConfigSchema,
   deleteIntegration,
   findIntegrationById,
   type HttpConfig,
@@ -41,6 +42,8 @@ export async function integrationRoutes(app: FastifyInstance) {
   const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
 
   const base = () => app.env.PUBLIC_URL ?? `http://localhost:${app.env.PORT}`
+  /** Every client built here checks its destination on each request and redirect. */
+  const outbound = { allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS }
 
   /**
    * Validate before writing.
@@ -58,7 +61,7 @@ export async function integrationRoutes(app: FastifyInstance) {
      * the wrong moment to find out the URL was wrong.
      */
     if (kind === 'http') {
-      const result = await new HttpConnector(config as HttpConfig).send(TEST_EVENT)
+      const result = await new HttpConnector(config as HttpConfig, outbound).send(TEST_EVENT)
 
       if (result.diagnosis) {
         return {
@@ -75,7 +78,7 @@ export async function integrationRoutes(app: FastifyInstance) {
     }
 
     if (kind === 'chatwoot') {
-      const client = new ChatwootClient(config as ChatwootConfig)
+      const client = new ChatwootClient(config as ChatwootConfig, outbound)
       const inbox = await client.verify()
 
       if (inbox.channelType !== 'Channel::Api') {
@@ -88,7 +91,7 @@ export async function integrationRoutes(app: FastifyInstance) {
       return { detail: `Inbox "${inbox.inboxName}" ready.` }
     }
 
-    await new TypebotClient(config as TypebotConfig).verify()
+    await new TypebotClient(config as TypebotConfig, outbound).verify()
     return { detail: 'Flow reached and responding.' }
   }
 
@@ -111,7 +114,18 @@ export async function integrationRoutes(app: FastifyInstance) {
       return raw.inboxId
     }
 
-    const client = new ChatwootClient(partial as ChatwootConfig)
+    /*
+     * Normalised and checked before the first request, not after: creating an
+     * inbox is a POST with the token to whatever address arrived, and the
+     * guard on the parsed config used to run only once this had already gone.
+     */
+    const parsedBase = chatwootConfigSchema.shape.baseUrl.safeParse(partial.baseUrl)
+    if (!parsedBase.success) throw badRequest('Invalid Chatwoot address.')
+    partial.baseUrl = parsedBase.data
+    raw.baseUrl = parsedBase.data
+    await assertPublicTarget(partial.baseUrl, { ...outbound, field: 'Chatwoot address' })
+
+    const client = new ChatwootClient(partial as ChatwootConfig, outbound)
 
     try {
       if (typeof raw.createInbox === 'string' && raw.createInbox.trim()) {
@@ -214,11 +228,14 @@ export async function integrationRoutes(app: FastifyInstance) {
         field: 'Chatwoot address',
       })
 
-      const client = new ChatwootClient({
-        baseUrl: baseUrl.replace(/\/+$/, ''),
-        accountId: accountId ?? 0,
-        apiAccessToken,
-      } as ChatwootConfig)
+      const client = new ChatwootClient(
+        {
+          baseUrl: baseUrl.replace(/\/+$/, ''),
+          accountId: accountId ?? 0,
+          apiAccessToken,
+        } as ChatwootConfig,
+        outbound,
+      )
 
       let accounts: Awaited<ReturnType<ChatwootClient['accounts']>>
       try {
@@ -297,7 +314,7 @@ export async function integrationRoutes(app: FastifyInstance) {
       })
 
       try {
-        const result = await new HttpConnector(config).send(TEST_EVENT)
+        const result = await new HttpConnector(config, outbound).send(TEST_EVENT)
 
         return {
           ok: result.diagnosis === null,

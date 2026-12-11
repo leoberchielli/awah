@@ -1,3 +1,4 @@
+import { guardedFetch, type OutboundOptions } from '../../lib/net-guard'
 import type { TypebotConfig } from '../config'
 
 export class TypebotError extends Error {
@@ -64,15 +65,13 @@ export interface FlowTurn {
  * delivery and the risk engine of the gateway underneath.
  */
 export class TypebotClient {
-  private readonly fetchImpl: typeof fetch
   private readonly timeoutMs: number
 
   constructor(
     private readonly config: TypebotConfig,
-    options?: { fetch?: typeof fetch; timeoutMs?: number },
+    private readonly options: OutboundOptions & { timeoutMs?: number } = {},
   ) {
-    this.fetchImpl = options?.fetch ?? fetch
-    this.timeoutMs = options?.timeoutMs ?? 20_000
+    this.timeoutMs = options.timeoutMs ?? 20_000
   }
 
   private async request<T>(path: string, body: unknown): Promise<T> {
@@ -80,17 +79,26 @@ export class TypebotClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const response = await this.fetchImpl(`${this.config.baseUrl}/api/v1${path}`, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'content-type': 'application/json',
-          ...(this.config.apiToken
-            ? { authorization: `Bearer ${this.config.apiToken}` }
-            : undefined),
+      const response = await guardedFetch(
+        `${this.config.baseUrl}/api/v1${path}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'content-type': 'application/json',
+            ...(this.config.apiToken
+              ? { authorization: `Bearer ${this.config.apiToken}` }
+              : undefined),
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      })
+        {
+          fetchImpl: this.options.fetch,
+          allowPrivate: this.options.allowPrivate,
+          resolve: this.options.resolve,
+          field: 'Typebot address',
+        },
+      )
 
       const text = await response.text()
       const parsed = text ? safeJson(text) : null

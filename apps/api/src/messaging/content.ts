@@ -2,7 +2,7 @@ import { and, type Database, eq, type MessageType, schema } from '@awah/db'
 import { z } from 'zod'
 import type { MessageKeyRef, OutboundContent, OutboundMedia, QuotedRef } from '../engines/types'
 import { badRequest, notFound } from '../lib/errors'
-import { assertPublicTarget } from '../lib/net-guard'
+import { guardedFetch } from '../lib/net-guard'
 
 /**
  * Media in a send request: a URL the gateway fetches, or the bytes in base64.
@@ -277,6 +277,23 @@ export interface MediaFetchOptions {
   allowPrivate: boolean
   fetchImpl?: typeof fetch
   timeoutMs?: number
+  /** Injected in tests. */
+  resolve?: (hostname: string) => Promise<string[]>
+}
+
+/**
+ * The policy for `media.url`, from the environment.
+ *
+ * Its own setting and not `ALLOW_PRIVATE_INTEGRATION_TARGETS`: that one is an
+ * administrator's choice about where integrations deliver, while `media.url`
+ * is sent by any operator key, fetched by the server and forwarded over
+ * WhatsApp — a read proxy into the network if it inherited the opt-in.
+ */
+export function mediaFetchPolicy(env: {
+  MEDIA_MAX_BYTES: number
+  MEDIA_URL_ALLOW_PRIVATE: boolean
+}): MediaFetchOptions {
+  return { maxBytes: env.MEDIA_MAX_BYTES, allowPrivate: env.MEDIA_URL_ALLOW_PRIVATE }
 }
 
 /** Reads a response body up to a ceiling, without trusting Content-Length. */
@@ -321,17 +338,21 @@ export async function resolveMedia(
     }
   }
 
-  const url = await assertPublicTarget(input.url ?? '', {
-    allowPrivate: options.allowPrivate,
-    field: 'media.url',
-  })
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000)
   try {
-    const response = await (options.fetchImpl ?? fetch)(url, {
-      signal: controller.signal,
-      redirect: 'error',
-    })
+    const response = await guardedFetch(
+      input.url ?? '',
+      { signal: controller.signal },
+      {
+        allowPrivate: options.allowPrivate,
+        field: 'media.url',
+        optInSetting: 'MEDIA_URL_ALLOW_PRIVATE',
+        fetchImpl: options.fetchImpl,
+        resolve: options.resolve,
+        maxRedirects: 0,
+      },
+    )
     if (!response.ok) throw new Error(`Downloading media.url answered HTTP ${response.status}.`)
     const data = await readCapped(response, options.maxBytes)
     if (data.length === 0) throw new Error('media.url returned an empty file.')
@@ -340,11 +361,20 @@ export async function resolveMedia(
       input.mimeType ??
       response.headers.get('content-type')?.split(';')[0]?.trim() ??
       'application/octet-stream'
-    const fileName =
-      input.fileName ?? (decodeURIComponent(url.pathname.split('/').pop() ?? '') || undefined)
+    // The guard already parsed this address, so it is a valid URL here.
+    const fileName = input.fileName ?? fileNameFrom(new URL(input.url ?? ''))
     return { data, mimeType, fileName }
   } finally {
     clearTimeout(timer)
+  }
+}
+
+/** The last path segment, or nothing when it is empty or not valid percent-encoding. */
+function fileNameFrom(url: URL): string | undefined {
+  try {
+    return decodeURIComponent(url.pathname.split('/').pop() ?? '') || undefined
+  } catch {
+    return undefined
   }
 }
 

@@ -49,17 +49,26 @@ o que é decisão consciente.
 - **Falsificação de evento da Meta.** O callback é o único endpoint público, e o
   `appSecret` é obrigatório justamente por isso. A conferência é HMAC sobre os
   bytes crus.
-- **A rede do próprio servidor.** Quatro recursos aceitam uma URL do usuário e
+- **A rede do próprio servidor.** Cinco recursos aceitam uma URL do usuário e
   fazem o servidor buscá-la: assinatura de webhook, os endereços base do
-  Chatwoot e do Typebot, e o conector HTTP — cujo botão de teste devolve o corpo
-  da resposta na tela. Todos recusam destino que resolva para loopback, faixa
-  privada, link-local (inclusive `169.254.169.254`, onde os provedores guardam
-  credencial de instância), CGNAT ou multicast. A entrega de webhook é conferida
-  de novo na hora do envio, não só quando a assinatura foi criada.
+  Chatwoot e do Typebot, o conector HTTP — cujo botão de teste devolve o corpo
+  da resposta na tela — e o `media.url` de um envio, cujos bytes saem de novo
+  pelo WhatsApp. Todos recusam destino que resolva para loopback, faixa privada,
+  link-local (inclusive `169.254.169.254`, onde os provedores guardam credencial
+  de instância), CGNAT, multicast ou qualquer IPv6 fora do unicast global — e
+  IPv4 escrito dentro de IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:7f00:1]`, 6to4,
+  NAT64) é julgado pelo IPv4 que carrega. A conferência roda em toda
+  requisição, não só quando a URL foi salva, e em cada salto de redirect: os
+  redirects são seguidos à mão, cada endereço novo conferido como o primeiro, e
+  um salto para outra origem descarta todo cabeçalho de credencial. O
+  `media.url` não segue redirect nenhum.
 
-  `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` desliga a restrição para uma
-  instância que realmente conversa com um Chatwoot ou n8n interno. Não ligue em
-  nada que o público alcance.
+  `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` desliga a restrição para webhooks e
+  integrações numa instância que realmente conversa com um Chatwoot ou n8n
+  interno. Ela **não** abre o `media.url`: esse tem chave própria,
+  `MEDIA_URL_ALLOW_PRIVATE` (desligada por padrão), porque qualquer chave de
+  operador envia mídia, enquanto só um administrador configura integração. Não
+  ligue nenhuma das duas em nada que o público alcance.
 
 ### O que não é protegido
 
@@ -122,10 +131,10 @@ Lista mínima. As três primeiras o processo cobra sozinho; as outras não.
 7. **Feche o registro.** `POST /v1/auth/register` já fecha sozinho quando existe
    uma organização, mas confira que ela existe antes de abrir a porta.
 
-8. **Deixe `ALLOW_PRIVATE_INTEGRATION_TARGETS` desligada.** Ligada ela não vem, e
-   assim deve ficar onde gente não confiável cria webhook ou integração: a URL
-   que essa pessoa escolhe é uma requisição que o seu servidor faz, de dentro da
-   sua rede.
+8. **Deixe `ALLOW_PRIVATE_INTEGRATION_TARGETS` e `MEDIA_URL_ALLOW_PRIVATE`
+   desligadas.** Ligadas elas não vêm, e assim devem ficar onde gente não
+   confiável cria webhook, integração ou envio: a URL que essa pessoa escolhe é
+   uma requisição que o seu servidor faz, de dentro da sua rede.
 
 ## Divulgação
 

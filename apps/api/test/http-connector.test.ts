@@ -8,6 +8,9 @@ import {
 } from '../src/integrations/http/connector'
 import { verify } from '../src/webhooks/signature'
 
+/** Every test host resolves to a public address, so the outbound guard lets it through. */
+const publicDns = async () => ['93.184.216.34']
+
 const CONFIG = httpConfigSchema.parse({ url: 'https://my-flow.example.com/awah' })
 
 function response(body: string, status = 200): Response {
@@ -24,6 +27,7 @@ function connector(body: string, status = 200, extra?: Partial<typeof CONFIG>) {
   return {
     connector: new HttpConnector(httpConfigSchema.parse({ ...CONFIG, ...extra }), {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }),
     calls: calls,
   }
@@ -190,5 +194,22 @@ describe('sending', () => {
   it('the wait cap is short by default and bounded', () => {
     expect(CONFIG.timeoutMs).toBe(10_000)
     expect(() => httpConfigSchema.parse({ url: CONFIG.url, timeoutMs: 120_000 })).toThrow()
+  })
+})
+
+describe('redirects', () => {
+  it('a 307 into loopback never reaches it', async () => {
+    const requested: string[] = []
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      requested.push(String(url))
+      return new Response(null, { status: 307, headers: { location: 'http://127.0.0.1:20247/' } })
+    })
+    const http = new HttpConnector(CONFIG, {
+      fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
+    })
+
+    await expect(http.send(TEST_EVENT)).rejects.toThrow('inside this server')
+    expect(requested).toEqual(['https://my-flow.example.com/awah'])
   })
 })

@@ -1,3 +1,4 @@
+import { guardedFetch, type OutboundOptions } from '../../lib/net-guard'
 import { sign } from '../../webhooks/signature'
 import type { HttpConfig } from '../config'
 
@@ -59,14 +60,10 @@ export interface ConnectorResponse {
  * here.
  */
 export class HttpConnector {
-  private readonly fetchImpl: typeof fetch
-
   constructor(
     private readonly config: HttpConfig,
-    options?: { fetch?: typeof fetch },
-  ) {
-    this.fetchImpl = options?.fetch ?? fetch
-  }
+    private readonly options: OutboundOptions = {},
+  ) {}
 
   async send(event: EngineMessageEvent): Promise<ConnectorResponse> {
     const body = JSON.stringify(event)
@@ -77,30 +74,38 @@ export class HttpConnector {
     const startedAt = Date.now()
 
     try {
-      const response = await this.fetchImpl(this.config.url, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'content-type': 'application/json',
-          'user-agent': 'awah-gateway',
-          /**
-           * Same signature as the webhooks: HMAC over `timestamp.body`.
-           *
-           * Reusing the scheme is not code economy — it is so that anyone who
-           * already validates an AWAH webhook validates this with the same
-           * function, and so the SDK serves both without a second
-           * implementation.
-           */
-          ...(this.config.secret
-            ? {
-                'x-awah-signature': sign(body, this.config.secret, timestamp),
-                'x-awah-timestamp': String(timestamp),
-              }
-            : {}),
-          ...this.config.headers,
+      const response = await guardedFetch(
+        this.config.url,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'content-type': 'application/json',
+            'user-agent': 'awah-gateway',
+            /**
+             * Same signature as the webhooks: HMAC over `timestamp.body`.
+             *
+             * Reusing the scheme is not code economy — it is so that anyone who
+             * already validates an AWAH webhook validates this with the same
+             * function, and so the SDK serves both without a second
+             * implementation.
+             */
+            ...(this.config.secret
+              ? {
+                  'x-awah-signature': sign(body, this.config.secret, timestamp),
+                  'x-awah-timestamp': String(timestamp),
+                }
+              : {}),
+            ...this.config.headers,
+          },
+          body: body,
         },
-        body: body,
-      })
+        {
+          fetchImpl: this.options.fetch,
+          allowPrivate: this.options.allowPrivate,
+          resolve: this.options.resolve,
+        },
+      )
 
       const durationMs = Date.now() - startedAt
       const text = await response.text().catch(() => '')

@@ -4,7 +4,7 @@ import fp from 'fastify-plugin'
 import { DEMO_WEBHOOK_PATH } from '../demo/seed'
 import type { Env } from '../env'
 import { IntegrationDispatcher } from '../integrations/dispatcher'
-import { bodyOf, readStoredContent } from '../messaging/content'
+import { bodyOf, mediaFetchPolicy, readStoredContent } from '../messaging/content'
 import { OutboxDispatcher } from '../messaging/dispatcher'
 import { inboundColumns, messageReceivedPayload } from '../messaging/inbound'
 import {
@@ -54,6 +54,7 @@ export const workersPlugin = fp(
       encryptionKey,
       logger: app.log,
       maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
+      allowPrivateTargets: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
     })
     app.decorate('integrations', integrations)
 
@@ -200,10 +201,7 @@ export const workersPlugin = fp(
       batchSize: app.env.OUTBOX_BATCH_SIZE,
       maxConcurrent: app.env.OUTBOX_MAX_CONCURRENT,
       stuckAfterMs: app.env.OUTBOX_STUCK_AFTER_MS,
-      media: {
-        maxBytes: app.env.MEDIA_MAX_BYTES,
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-      },
+      media: mediaFetchPolicy(app.env),
 
       /**
        * Every decision becomes a row in `risk_events`, including the ones that

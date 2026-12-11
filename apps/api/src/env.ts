@@ -242,6 +242,18 @@ const envSchema = z.object({
    */
   ALLOW_PRIVATE_INTEGRATION_TARGETS: boolish.default(false),
 
+  /**
+   * Lets `media.url` in a send point at private addresses.
+   *
+   * A separate switch on purpose. The one above is an administrator's choice
+   * about where integrations deliver; `media.url` is something any operator key
+   * sends, and the server fetches it and forwards the bytes over WhatsApp — a
+   * read proxy into the network. Opening internal webhooks must not hand that
+   * to every operator. Off by default; turn it on only when the files really
+   * live on an internal server and every key that can send is trusted with it.
+   */
+  MEDIA_URL_ALLOW_PRIVATE: boolish.default(false),
+
   // ---- declarative provisioning ----
   /**
    * An API key the instance guarantees at boot, for deployments where no one

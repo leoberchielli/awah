@@ -49,17 +49,25 @@ reporting a deliberate decision as a flaw.
   signature.
 - **Forged Meta events.** The callback is the only public endpoint, and that is
   exactly why `appSecret` is required. The check is an HMAC over the raw bytes.
-- **The server's own network.** Four features take a URL from a user and make
+- **The server's own network.** Five features take a URL from a user and make
   the server fetch it: webhook subscriptions, the Chatwoot and Typebot base
-  URLs, and the HTTP connector — whose test button returns the response body on
-  screen. Every one of them refuses a destination that resolves to loopback, a
-  private range, link-local (including `169.254.169.254`, where cloud providers
-  keep instance credentials), CGNAT or multicast. Webhook deliveries are checked
-  again at delivery time, not only when the subscription was created.
+  URLs, the HTTP connector — whose test button returns the response body on
+  screen — and `media.url` in a send, whose bytes go back out over WhatsApp.
+  Every one of them refuses a destination that resolves to loopback, a private
+  range, link-local (including `169.254.169.254`, where cloud providers keep
+  instance credentials), CGNAT, multicast or any IPv6 outside global unicast —
+  and IPv4 written inside IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:7f00:1]`, 6to4,
+  NAT64) is judged by the IPv4 it carries. The check runs on every request, not
+  only when the URL was saved, and on every redirect hop: redirects are followed
+  by hand, each new address checked like the first, and a hop to another origin
+  drops every credential header. `media.url` does not follow redirects at all.
 
-  `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` turns the restriction off for an
-  instance that genuinely talks to an internal Chatwoot or n8n. Do not set it on
-  anything the public can reach.
+  `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` turns the restriction off for
+  webhooks and integrations on an instance that genuinely talks to an internal
+  Chatwoot or n8n. It does **not** open `media.url`: that one has its own
+  switch, `MEDIA_URL_ALLOW_PRIVATE` (off by default), because any operator key
+  can send media while only an administrator configures integrations. Do not
+  set either on anything the public can reach.
 
 ### What is not protected
 
@@ -124,10 +132,10 @@ does not.
 7. **Close registration.** `POST /v1/auth/register` already closes itself once an
    organization exists, but check that it does exist before opening the door.
 
-8. **Leave `ALLOW_PRIVATE_INTEGRATION_TARGETS` off.** On by default it is not,
-   and it should stay that way anywhere untrusted people can create a webhook or
-   an integration: the URL they choose is a request your server makes, from
-   inside your network.
+8. **Leave `ALLOW_PRIVATE_INTEGRATION_TARGETS` and `MEDIA_URL_ALLOW_PRIVATE`
+   off.** On by default they are not, and they should stay that way anywhere
+   untrusted people can create a webhook, an integration or a send: the URL they
+   choose is a request your server makes, from inside your network.
 
 ## Disclosure
 
