@@ -266,7 +266,9 @@ export async function chatRoutes(app: FastifyInstance) {
         limit: body.limit,
       })
 
+      let sent = rows
       if (!body.dryRun) {
+        sent = []
         for (const row of rows) {
           const emit = (db: DbExecutor) =>
             emitWebhook(db, {
@@ -277,18 +279,20 @@ export async function chatRoutes(app: FastifyInstance) {
             })
           if (body.onlyUnannounced) {
             // A live arrival may have announced it meanwhile: claim, do not assume.
-            await announceOnce(app.db, row.id, emit)
+            if (await announceOnce(app.db, row.id, emit)) sent.push(row)
           } else {
             await emit(app.db)
             await markAnnounced(app.db, row.id)
+            sent.push(row)
           }
         }
       }
 
+      // What actually went out: a row a live arrival announced meanwhile is not counted.
       return {
-        count: rows.length,
+        count: sent.length,
         dryRun: body.dryRun,
-        messages: rows.map((row) => ({
+        messages: sent.map((row) => ({
           messageId: row.engineMessageId,
           chatId: row.chatId,
           fromPhone: row.fromPhone,

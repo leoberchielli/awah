@@ -141,6 +141,26 @@ describe.skipIf(!hasInfra)('inbound messages, redelivery and rich sends', () => 
     expect(again.json().count).toBe(0)
   })
 
+  /** Two redeliveries at once send the message once, and say so: the counts add up to one. */
+  it('reports how many it really sent', async () => {
+    await receive('RACE1', { fromHistory: true })
+    const since = new Date(Date.now() - 60_000).toISOString()
+    const call = () =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/sessions/${sessionId}/messages/redeliver`,
+        headers: auth(),
+        payload: { since, fromPhone: '5511988887777' },
+      })
+    const [a, b] = await Promise.all([call(), call()])
+    const counted = [a, b].map((r) => r.json().count as number)
+    const sentRace = [a, b].flatMap((r) =>
+      r.json().messages.map((m: { messageId: string }) => m.messageId),
+    )
+    expect(sentRace.filter((id: string) => id === 'RACE1')).toHaveLength(1)
+    expect(counted.reduce((x, y) => x + y, 0)).toBe(sentRace.length)
+  })
+
   it('lists history by sender number, with media and history flags', async () => {
     const res = await app.inject({
       method: 'GET',
