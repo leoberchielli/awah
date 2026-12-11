@@ -42,7 +42,7 @@ export const outboxMessages = pgTable(
      */
     seq: bigserial('seq', { mode: 'number' }).notNull(),
 
-    /** Idempotency: the same id from the client never produces two sends. */
+    /** Idempotency: the same id from the client never produces two sends on a session. */
     clientMessageId: text('client_message_id').notNull(),
     chatId: text('chat_id').notNull(),
     type: messageType('type').notNull(),
@@ -71,7 +71,12 @@ export const outboxMessages = pgTable(
     sentAt: timestamp('sent_at', { withTimezone: true }),
   },
   (t) => [
-    unique('outbox_client_message_key').on(t.orgId, t.clientMessageId),
+    /*
+     * Idempotency per session. Org-wide, a send on one session resolved to,
+     * or silently suppressed, another session's row with the same key — and
+     * handed it to a key whose scope did not even reach that session.
+     */
+    unique('outbox_client_message_key').on(t.orgId, t.sessionId, t.clientMessageId),
     // Scheduler sweep: picks up what is eligible now, in arrival order.
     index('outbox_dispatch_idx').on(t.status, t.availableAt, t.seq),
     // FIFO order within a chat, with parallelism across distinct chats.

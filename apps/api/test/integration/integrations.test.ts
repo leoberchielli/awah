@@ -244,7 +244,7 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
         return rows.length > before ? rows : null
       })
 
-      const newRow = after?.find((l) => l.clientMessageId === 'chatwoot:1001')
+      const newRow = after?.find((l) => l.clientMessageId === `chatwoot:${integrationId}:1001`)
       expect(newRow?.chatId).toBe(CHAT_ID)
       expect((newRow?.payload as { text?: string })?.text).toBe('agent reply')
     })
@@ -260,7 +260,9 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
       await webhook(agentReply(2002))
 
       const duplicates = await wait(async () => {
-        const rows = (await queue()).filter((l) => l.clientMessageId === 'chatwoot:2002')
+        const rows = (await queue()).filter(
+          (l) => l.clientMessageId === `chatwoot:${integrationId}:2002`,
+        )
         return rows.length > 0 ? rows : null
       })
 

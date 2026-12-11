@@ -605,7 +605,8 @@ async function processar(
      * Chatwoot redelivers a webhook when it does not get a 200 in time; without
      * this key, a redelivery would send the same reply to the customer twice.
      */
-    clientMessageId: `chatwoot:${event.id}`,
+    // Per integration: two Chatwoot inboxes in one org can reuse message ids.
+    clientMessageId: `chatwoot:${integrationId}:${event.id}`,
     type: 'text',
     payload: { text: content },
     maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,

@@ -61,6 +61,27 @@ describe.skipIf(!hasInfra)('outbox queue', () => {
       expect(all).toHaveLength(1)
     })
 
+    /**
+     * The key is the session's, not the org's: the same id on another session
+     * is another send, and never resolves to — or suppresses — this one.
+     */
+    it('keeps the same clientMessageId apart on different sessions', async () => {
+      const otherSession = await createSession(db, org.orgId)
+      const id = randomUUID()
+      const first = await enqueue('5511900000003@s.whatsapp.net', 'aqui', id)
+      const there = await repo.enqueue({
+        sessionId: otherSession,
+        chatId: '5511900000003@s.whatsapp.net',
+        clientMessageId: id,
+        type: 'text',
+        payload: { text: 'la' },
+      })
+
+      expect(there.created).toBe(true)
+      expect(there.row.id).not.toBe(first.row.id)
+      expect(there.row.sessionId).toBe(otherSession)
+    })
+
     /** The client's retry gets back the original row, not the second attempt. */
     it('returns the original send on a resend', async () => {
       const id = randomUUID()

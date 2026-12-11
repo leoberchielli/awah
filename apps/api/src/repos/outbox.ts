@@ -57,7 +57,7 @@ export class OutboxRepository extends TenantRepository {
   /**
    * Queues a send.
    *
-   * The `onConflictDoNothing` on `(org_id, client_message_id)` is the
+   * The `onConflictDoNothing` on `(org_id, session_id, client_message_id)` is the
    * idempotency of §4.2: a client that resends after a network timeout does not
    * produce two sends. When nothing is inserted we return the existing row —
    * the response is the same both times, which is the behavior that makes the
@@ -83,18 +83,22 @@ export class OutboxRepository extends TenantRepository {
         ...(input.maxAttempts ? { maxAttempts: input.maxAttempts } : {}),
       })
       .onConflictDoNothing({
-        target: [schema.outboxMessages.orgId, schema.outboxMessages.clientMessageId],
+        target: [
+          schema.outboxMessages.orgId,
+          schema.outboxMessages.sessionId,
+          schema.outboxMessages.clientMessageId,
+        ],
       })
       .returning(COLUMNS)
 
     if (inserted) return { row: inserted, created: true }
 
-    const existing = await this.findByClientId(input.clientMessageId)
+    const existing = await this.findByClientId(input.clientMessageId, input.sessionId)
     if (!existing) throw new Error('idempotency conflict with no matching row')
     return { row: existing, created: false }
   }
 
-  async findByClientId(clientMessageId: string): Promise<OutboxRow | null> {
+  async findByClientId(clientMessageId: string, sessionId?: string): Promise<OutboxRow | null> {
     const [row] = await this.db
       .select(COLUMNS)
       .from(schema.outboxMessages)
@@ -102,6 +106,8 @@ export class OutboxRepository extends TenantRepository {
         and(
           eq(schema.outboxMessages.orgId, this.orgId),
           eq(schema.outboxMessages.clientMessageId, clientMessageId),
+          sessionId ? eq(schema.outboxMessages.sessionId, sessionId) : undefined,
+          this.inScope(),
         ),
       )
       .limit(1)
