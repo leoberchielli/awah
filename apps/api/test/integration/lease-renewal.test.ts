@@ -36,13 +36,15 @@ describe.skipIf(!hasInfra)('ownership renewal when Redis is unreachable', () => 
     await app?.close()
   })
 
-  function managerWith(renew: () => Promise<boolean>) {
-    const unreachable = () => Promise.reject(new Error('connect ECONNREFUSED'))
+  function managerWith(
+    renew: () => Promise<boolean>,
+    cleanup: () => Promise<void> = () => Promise.reject(new Error('connect ECONNREFUSED')),
+  ) {
     const lease = {
       ttl: 2000,
       acquire: async () => true,
       renew,
-      release: unreachable,
+      release: cleanup,
       owner: async () => 'awah-test',
       owners: async () => new Map(),
     } as unknown as SessionLease
@@ -58,7 +60,7 @@ describe.skipIf(!hasInfra)('ownership renewal when Redis is unreachable', () => 
         clear: async () => {},
         read: async () => null,
       } as unknown as QrCache,
-      commands: { claim: async () => {}, unclaim: async () => {} } as unknown as CommandBus,
+      commands: { claim: async () => {}, unclaim: cleanup } as unknown as CommandBus,
       leaseRenewMs: 100,
     })
   }
@@ -86,8 +88,36 @@ describe.skipIf(!hasInfra)('ownership renewal when Redis is unreachable', () => 
     expect(manager.isRunning(sessionId)).toBe(false)
   }, 15_000)
 
+  /**
+   * A partition that drops packets never answers: the renewal hangs instead of
+   * failing, and the node used to keep its socket forever. Releasing the lease
+   * and unclaiming the bus hang the same way, and must not hold the socket
+   * open either. The socket has to be closed before the lease could have
+   * expired — before another node could adopt the session.
+   */
+  it('closes the socket in time when Redis never answers', async () => {
+    const never = () => new Promise<never>(() => {})
+    const manager = managerWith(never, never)
+    const sessionId = await simulatorSession()
+    const acquiredAt = Date.now()
+    await manager.start(org.orgId, sessionId)
+    const adapter = manager.adapterFor(sessionId)
+    expect(adapter?.isReady()).toBe(true)
+
+    while (manager.isRunning(sessionId) && Date.now() - acquiredAt < 4000) await sleep(20)
+    const closedAfter = Date.now() - acquiredAt
+
+    expect(manager.isRunning(sessionId)).toBe(false)
+    expect(adapter?.isReady()).toBe(false)
+    // The lease (TTL 2000 ms from acquisition) could not have expired yet.
+    expect(closedAfter).toBeLessThan(2000)
+  }, 15_000)
+
   it('keeps the session while renewals succeed', async () => {
-    const manager = managerWith(async () => true)
+    const manager = managerWith(
+      async () => true,
+      async () => {},
+    )
     const sessionId = await simulatorSession()
     await manager.start(org.orgId, sessionId)
     await sleep(2500)
@@ -159,4 +189,60 @@ describe.skipIf(!hasInfra)('commands from another replica', () => {
     await expect(command(org.orgId)).resolves.toBeDefined()
     await manager.stop(org.orgId, sessionId)
   })
+})
+
+describe.skipIf(!hasInfra)('ownership renewal with the default timings', () => {
+  let app: FastifyInstance
+  let org: SeededOrg
+
+  beforeAll(async () => {
+    app = await buildApp(loadEnv())
+    await app.ready()
+    org = await seedOrg(app.db)
+  })
+
+  afterAll(async () => {
+    await org?.cleanup()
+    await app?.close()
+  })
+
+  /**
+   * TTL 15 s, renewal every 5 s: a healthy session must ride through several
+   * renewals. A deadline margin of two renewal intervals once dropped it at
+   * the first tick.
+   */
+  it('keeps a healthy session across renewals', async () => {
+    const manager = new SessionManager({
+      db: app.db,
+      logger: quiet,
+      nodeId: 'awah-test',
+      encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
+      engineLogLevel: 'silent',
+      lease: {
+        ttl: 1500,
+        acquire: async () => true,
+        renew: async () => true,
+        release: async () => {},
+        owner: async () => 'awah-test',
+        owners: async () => new Map(),
+      } as unknown as SessionLease,
+      qrCache: {
+        publish: async () => {},
+        clear: async () => {},
+        read: async () => null,
+      } as unknown as QrCache,
+      commands: { claim: async () => {}, unclaim: async () => {} } as unknown as CommandBus,
+      // Same proportion as the defaults (15000 / 5000).
+      leaseRenewMs: 500,
+    })
+    const [row] = await app.db
+      .insert(schema.sessions)
+      .values({ orgId: org.orgId, name: `sim-${randomUUID().slice(0, 8)}`, engine: 'simulator' })
+      .returning({ id: schema.sessions.id })
+    const sessionId = row?.id as string
+    await manager.start(org.orgId, sessionId)
+    await sleep(3200)
+    expect(manager.isRunning(sessionId)).toBe(true)
+    await manager.stop(org.orgId, sessionId)
+  }, 15_000)
 })

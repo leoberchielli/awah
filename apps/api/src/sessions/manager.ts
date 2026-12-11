@@ -67,6 +67,10 @@ interface RunningSession {
   leaseTimer: NodeJS.Timeout | null
   /** Last moment the lease was known to be ours: acquired or renewed. */
   leaseConfirmedAt: number
+  /** A renewal still waiting on Redis; a hung one does not start another. */
+  renewing: boolean
+  /** Checks the lease deadline on its own clock, answer from Redis or not. */
+  leaseWatch: NodeJS.Timeout | null
   /** Stops automatic reconnection from reviving a session we told to stop. */
   stopping: boolean
   qrAnnounced: boolean
@@ -343,6 +347,8 @@ export class SessionManager {
       timer: null,
       leaseTimer: null,
       leaseConfirmedAt: Date.now(),
+      renewing: false,
+      leaseWatch: null,
       stopping: false,
       qrAnnounced: false,
       clearAuth,
@@ -358,6 +364,10 @@ export class SessionManager {
       void this.renewLease(orgId, sessionId)
     }, this.leaseRenewMs)
     entry.leaseTimer.unref()
+    entry.leaseWatch = setInterval(() => {
+      void this.watchLease(orgId, sessionId)
+    }, this.leaseWatchMs())
+    entry.leaseWatch.unref()
 
     await repo.setStatus(sessionId, 'connecting', { ownerNodeId: this.deps.nodeId })
     await repo.recordEvent({
@@ -397,43 +407,99 @@ export class SessionManager {
    * replica may already have taken over, and two sockets on the same number
    * knock each other down.
    */
+  /**
+   * How long before the lease could expire the socket goes down: a fifth of
+   * the TTL, at most three seconds. The lease expires in Redis whether or not
+   * Redis answers us, and another node can adopt only after it expires, so
+   * stepping down this much earlier means two sockets never coexist.
+   */
+  private leaseSafetyMs(): number {
+    return Math.min(Math.floor(this.deps.lease.ttl / 5), 3000)
+  }
+
+  private leaseWatchMs(): number {
+    return Math.max(50, Math.floor(this.leaseSafetyMs() / 2))
+  }
+
+  /**
+   * Fail closed, on a clock of our own. Waiting for the renewal to fail is not
+   * enough: a partition that drops packets never answers at all, and the node
+   * would keep its socket while another adopts the session.
+   */
+  private async watchLease(orgId: string, sessionId: string): Promise<void> {
+    const current = this.running.get(sessionId)
+    if (!current) return
+    const deadline = current.leaseConfirmedAt + this.deps.lease.ttl - this.leaseSafetyMs()
+    if (Date.now() >= deadline) await this.stepDown(orgId, sessionId)
+  }
+
   private async renewLease(orgId: string, sessionId: string): Promise<void> {
     const current = this.running.get(sessionId)
+    if (!current || current.renewing) return
+
+    current.renewing = true
+    const startedAt = Date.now()
     try {
-      if (await this.deps.lease.renew(sessionId)) {
-        if (current) current.leaseConfirmedAt = Date.now()
+      // Bounded: a renewal that has not answered by then is not coming.
+      const limit = Math.min(this.leaseRenewMs, Math.floor(this.deps.lease.ttl / 3))
+      const renewed = await Promise.race([
+        this.deps.lease.renew(sessionId),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), limit).unref()),
+      ])
+      if (renewed === true) {
+        // From when the renewal was sent: Redis extended the lease no later than that.
+        current.leaseConfirmedAt = startedAt
+        return
+      }
+      if (renewed === 'timeout') {
+        this.deps.logger.error({ sessionId }, 'ownership renewal did not answer')
         return
       }
     } catch (error) {
       this.deps.logger.error({ err: error, sessionId }, 'failed to renew ownership')
-      /*
-       * Fail closed. Redis being unreachable does not stop the lease from
-       * expiring there, and once it expires the failover scanner of another
-       * node may open a second socket on the same auth state. Keep going only
-       * while the lease is certainly still ours: one renewal interval short of
-       * the TTL, the socket goes down.
-       */
-      const confirmedAt = current?.leaseConfirmedAt ?? 0
-      const safeUntil = confirmedAt + this.deps.lease.ttl - this.leaseRenewMs
-      if (Date.now() < safeUntil) return
+      return
+    } finally {
+      current.renewing = false
     }
 
+    // Redis answered: the lease is someone else's now.
+    await this.stepDown(orgId, sessionId)
+  }
+
+  /**
+   * Lets go of a session whose lease is gone or may be gone. The socket closes
+   * first; the Redis cleanup after it is best effort, because Redis may be the
+   * thing that is unreachable and must not hold the socket open.
+   */
+  private async stepDown(orgId: string, sessionId: string): Promise<void> {
+    const entry = this.running.get(sessionId)
+    if (!entry) return
     this.deps.logger.warn({ sessionId }, 'ownership lost, releasing session')
 
-    const entry = this.running.get(sessionId)
-    if (entry) entry.stopping = true
+    entry.stopping = true
+    this.running.delete(sessionId)
+    if (entry.timer) clearTimeout(entry.timer)
+    if (entry.leaseTimer) clearInterval(entry.leaseTimer)
+    if (entry.leaseWatch) clearInterval(entry.leaseWatch)
 
-    await this.teardown(sessionId)
-    await entry?.adapter.disconnect()
-
-    const repo = this.repo(orgId)
-    await repo.recordEvent({
-      sessionId,
-      type: 'lease_lost',
-      cause: 'Ownership expired and was taken over by another node',
-      causeCode: 'ownership_lost',
-      nodeId: this.deps.nodeId,
+    await entry.adapter.disconnect().catch((error) => {
+      this.deps.logger.warn({ err: error, sessionId }, 'failed to close the socket')
     })
+
+    void Promise.allSettled([
+      this.deps.commands.unclaim(sessionId),
+      this.deps.lease.release(sessionId),
+    ])
+
+    await this.repo(orgId)
+      .recordEvent({
+        sessionId,
+        type: 'lease_lost',
+        cause: 'Ownership expired and was taken over by another node',
+        causeCode: 'ownership_lost',
+        nodeId: this.deps.nodeId,
+      })
+      .catch(() => undefined)
   }
 
   /** Tears down the local state without touching the database or the socket. */
@@ -443,6 +509,7 @@ export class SessionManager {
 
     if (entry?.timer) clearTimeout(entry.timer)
     if (entry?.leaseTimer) clearInterval(entry.leaseTimer)
+    if (entry?.leaseWatch) clearInterval(entry.leaseWatch)
 
     await this.deps.commands.unclaim(sessionId)
     // Best effort: with Redis down the lease expires on its own anyway, and a
