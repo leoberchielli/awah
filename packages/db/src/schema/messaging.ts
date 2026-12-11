@@ -123,6 +123,13 @@ export const messages = pgTable(
     mediaFileName: text('media_file_name'),
     mediaSha256: text('media_sha256'),
     contentExpiresAt: timestamp('content_expires_at', { withTimezone: true }),
+    /**
+     * When retention erased the content. A tombstone, kept apart from the
+     * expiry: a null expiry means "keep forever", and the purge used to write
+     * exactly that, so a redelivered copy could refill the media of a row that
+     * had already been erased and it would then never expire.
+     */
+    contentPurgedAt: timestamp('content_purged_at', { withTimezone: true }),
 
     /**
      * Came from history sync rather than live. History is stored to be found

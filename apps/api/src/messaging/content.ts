@@ -171,7 +171,6 @@ async function resolveRef(
       chatId: schema.messages.chatId,
       direction: schema.messages.direction,
       fromJid: schema.messages.fromJid,
-      body: schema.messages.body,
     })
     .from(schema.messages)
     .where(
@@ -196,8 +195,40 @@ async function resolveRef(
     id: engineMessageId,
     fromMe: row.direction === 'outbound',
     ...(isGroup && row.direction === 'inbound' && row.fromJid ? { participant: row.fromJid } : {}),
-    body: row.body,
+    /*
+     * No body: copying the quoted text into the outbox payload made a second
+     * copy of message content that retention never reached. It is looked up
+     * at send time (`withQuotedBody`), from the row retention governs.
+     */
   }
+}
+
+/**
+ * Fills the quoted text a reply needs to render, from `messages` at send time.
+ * Empty when retention already erased it — the quote still points at the right
+ * message, it just shows no preview.
+ */
+export async function withQuotedBody(
+  db: Database,
+  scope: { orgId: string; sessionId: string },
+  content: StoredContent,
+): Promise<StoredContent> {
+  if (!('quoted' in content) || !content.quoted || content.quoted.body !== undefined) {
+    return content
+  }
+  const [row] = await db
+    .select({ body: schema.messages.body })
+    .from(schema.messages)
+    .where(
+      and(
+        eq(schema.messages.orgId, scope.orgId),
+        eq(schema.messages.sessionId, scope.sessionId),
+        eq(schema.messages.chatId, content.quoted.chatId),
+        eq(schema.messages.engineMessageId, content.quoted.id),
+      ),
+    )
+    .limit(1)
+  return { ...content, quoted: { ...content.quoted, body: row?.body ?? null } }
 }
 
 /** Validated request content → what the outbox stores. */

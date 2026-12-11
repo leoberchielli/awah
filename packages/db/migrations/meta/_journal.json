@@ -71,6 +71,13 @@
       "when": 1797011724425,
       "tag": "0009_message_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797012134941,
+      "tag": "0010_content_tombstone",
+      "breakpoints": true
     }
   ]
 }

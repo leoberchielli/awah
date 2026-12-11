@@ -62,13 +62,21 @@ export async function recordMessage(
 ): Promise<RecordedMessage | null> {
   const days = await retention.retentionDays(input.orgId)
   const decision = applyRetention(input.body, days, input.occurredAt)
+  /*
+   * A copy that arrives already past its deadline — old history, a late
+   * redelivery — is stored as metadata and a tombstone, never with content
+   * the next purge would have to catch.
+   */
+  const born = new Date()
+  const alreadyExpired =
+    decision.contentExpiresAt !== null && decision.contentExpiresAt.getTime() <= born.getTime()
 
   /*
    * The media descriptor follows the same retention as the body: with
    * retention 0 nothing that could fetch the content is ever written, and once
    * the body expires the file stops being downloadable too.
    */
-  const keepsContent = days !== 0
+  const keepsContent = days !== 0 && !alreadyExpired
   const media = input.media ?? null
   const mediaRef =
     media && keepsContent && input.encryptionKey
@@ -96,13 +104,14 @@ export async function recordMessage(
       fromPhone: input.fromPhone ?? null,
       pushName: input.pushName ?? null,
       quotedEngineMessageId: input.quotedEngineMessageId ?? null,
-      body: decision.body,
+      body: alreadyExpired ? null : decision.body,
       mediaRef,
       mediaMimeType: media?.mimeType ?? null,
       mediaSize: media?.size ?? null,
       mediaFileName: media?.fileName ?? null,
       mediaSha256: media?.sha256 ?? null,
       contentExpiresAt: decision.contentExpiresAt,
+      contentPurgedAt: alreadyExpired ? born : null,
       fromHistory: input.fromHistory ?? false,
       outboxId: input.outboxId ?? null,
       occurredAt: input.occurredAt,
@@ -131,7 +140,19 @@ export async function recordMessage(
         pushName: sql`coalesce(${schema.messages.pushName}, excluded.push_name)`,
         chatIdAlt: sql`coalesce(${schema.messages.chatIdAlt}, excluded.chat_id_alt)`,
         fromJidAlt: sql`coalesce(${schema.messages.fromJidAlt}, excluded.from_jid_alt)`,
-        mediaRef: sql`coalesce(${schema.messages.mediaRef}, excluded.media_ref)`,
+        /*
+         * Media is filled in only on a row retention has not erased, and when
+         * it is, the expiry is computed again from the current policy — the
+         * row may have been born under retention 0, with no expiry at all.
+         */
+        mediaRef: sql`CASE WHEN ${schema.messages.contentPurgedAt} IS NOT NULL THEN NULL
+          ELSE coalesce(${schema.messages.mediaRef}, excluded.media_ref) END`,
+        contentExpiresAt: sql`CASE
+          WHEN ${schema.messages.contentPurgedAt} IS NULL
+            AND ${schema.messages.mediaRef} IS NULL
+            AND excluded.media_ref IS NOT NULL
+          THEN excluded.content_expires_at
+          ELSE ${schema.messages.contentExpiresAt} END`,
         fromHistory: sql`${schema.messages.fromHistory} AND excluded.from_history`,
       },
     })
@@ -238,16 +259,67 @@ export async function purgeExpiredContent(db: Database, limit = 1000): Promise<n
     SET body = NULL,
         media_ref = NULL,
         media_file_name = NULL,
-        content_expires_at = NULL,
+        content_purged_at = now(),
         updated_at = now()
     WHERE id IN (
       SELECT id FROM messages
       WHERE content_expires_at IS NOT NULL
         AND content_expires_at <= now()
+        AND content_purged_at IS NULL
       LIMIT ${limit}
     )
     RETURNING id
   `)
 
-  return [...result].length
+  const copies = await purgeDerivedCopies(db, limit)
+  return [...result].length + copies
+}
+
+/** What a redacted queue payload is replaced with. */
+export const REDACTED = { redacted: true } as const
+
+/**
+ * Retention for the copies of content outside `messages`.
+ *
+ * The outbox keeps what was sent (text, caption, media, contact card) and each
+ * webhook delivery keeps the event it carried (the body of a received message,
+ * among others), plus up to 1000 characters of the receiver's answer. Erasing
+ * only `messages` left all of that in place forever. Here a queue row is
+ * redacted once it is finished (sent, delivered or dead) and the organization's
+ * deadline has passed since it was created — at once, under retention 0. What
+ * stays is the metadata that feeds the counters. A redacted row can no longer
+ * be replayed: there is nothing left to send.
+ */
+async function purgeDerivedCopies(db: Database, limit: number): Promise<number> {
+  const outbox = await db.execute(sql`
+    UPDATE outbox_messages m
+    SET payload = ${JSON.stringify(REDACTED)}::jsonb, updated_at = now()
+    WHERE m.id IN (
+      SELECT q.id FROM outbox_messages q
+      JOIN orgs o ON o.id = q.org_id
+      WHERE q.status IN ('sent', 'dead')
+        AND o.retention_days >= 0
+        AND q.created_at <= now() - make_interval(days => o.retention_days)
+        AND NOT (q.payload ? 'redacted')
+      LIMIT ${limit}
+    )
+    RETURNING m.id
+  `)
+
+  const deliveries = await db.execute(sql`
+    UPDATE webhook_deliveries d
+    SET payload = ${JSON.stringify(REDACTED)}::jsonb, response_body = NULL
+    WHERE d.id IN (
+      SELECT w.id FROM webhook_deliveries w
+      JOIN orgs o ON o.id = w.org_id
+      WHERE w.status IN ('delivered', 'dead')
+        AND o.retention_days >= 0
+        AND w.created_at <= now() - make_interval(days => o.retention_days)
+        AND NOT (w.payload ? 'redacted')
+      LIMIT ${limit}
+    )
+    RETURNING d.id
+  `)
+
+  return [...outbox].length + [...deliveries].length
 }

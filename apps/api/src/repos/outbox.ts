@@ -1,4 +1,4 @@
-import { and, desc, eq, type MessageType, type OutboxStatus, schema } from '@awah/db'
+import { and, desc, eq, type MessageType, type OutboxStatus, schema, sql } from '@awah/db'
 import { TenantRepository } from './base'
 
 export interface OutboxRow {
@@ -138,6 +138,8 @@ export class OutboxRepository extends TenantRepository {
           eq(schema.outboxMessages.orgId, this.orgId),
           eq(schema.outboxMessages.id, id),
           eq(schema.outboxMessages.status, 'dead'),
+          // Retention already erased what it would send.
+          sql`NOT (${schema.outboxMessages.payload} ? 'redacted')`,
         ),
       )
       .returning({ id: schema.outboxMessages.id })

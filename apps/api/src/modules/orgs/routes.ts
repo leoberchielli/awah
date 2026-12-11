@@ -72,6 +72,8 @@ export async function orgRoutes(app: FastifyInstance) {
 
       const updated = await new OrgRepository(app.db, auth.orgId).update(request.body)
       if (!updated) throw notFound('Organization not found.')
+      // A new policy holds from the next message, not a minute later.
+      if (request.body.retentionDays !== undefined) app.retention.invalidate(auth.orgId)
       return updated
     },
   )

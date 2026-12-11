@@ -8,6 +8,7 @@ import {
   readStoredContent,
   textLengthOf,
   toOutboundContent,
+  withQuotedBody,
 } from './content'
 import {
   type ClaimedJob,
@@ -228,7 +229,10 @@ export class OutboxDispatcher {
 
       // Media is fetched here, after the risk engine's wait: a URL that answers
       // slowly costs this slot, never the HTTP request that queued the send.
-      const outbound = await toOutboundContent(content, this.deps.media)
+      const outbound = await toOutboundContent(
+        await withQuotedBody(this.deps.db, job, content),
+        this.deps.media,
+      )
       const result = await adapter.send(job.chatId, outbound)
       await markSent(this.deps.db, job.id, result.engineMessageId)
       await this.deps.risk.recordSent(

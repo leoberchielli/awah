@@ -207,8 +207,10 @@ describe.skipIf(!hasInfra)('inbound messages, redelivery and rich sends', () => 
         .from(schema.outboxMessages)
         .where(eq(schema.outboxMessages.id, res.json().outboxId))
       expect(row?.payload).toMatchObject({
-        content: { quoted: { id: 'GAP1', fromMe: false, chatId: chat, body: 'msg GAP1' } },
+        content: { quoted: { id: 'GAP1', fromMe: false, chatId: chat } },
       })
+      // The quoted text is not copied into the queue, where retention never reached it.
+      expect(JSON.stringify(row?.payload)).not.toContain('msg GAP1')
     })
 
     it('refuses targets that do not exist or cannot be edited', async () => {

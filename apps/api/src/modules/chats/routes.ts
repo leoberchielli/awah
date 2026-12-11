@@ -1,4 +1,4 @@
-import { and, eq, schema } from '@awah/db'
+import { and, eq, isNotNull, isNull, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
@@ -124,10 +124,21 @@ export async function chatRoutes(app: FastifyInstance) {
           { op: 'refreshMedia', descriptor },
         )
         descriptor = refreshed.descriptor
+        /*
+         * Only on a row that still has its media: retention may have erased it
+         * while the phone was uploading again, and this write must not bring
+         * the descriptor back.
+         */
         await app.db
           .update(schema.messages)
           .set({ mediaRef: encrypt(descriptor, encryptionKey), updatedAt: new Date() })
-          .where(eq(schema.messages.id, row.id))
+          .where(
+            and(
+              eq(schema.messages.id, row.id),
+              isNotNull(schema.messages.mediaRef),
+              isNull(schema.messages.contentPurgedAt),
+            ),
+          )
         data = await downloadBaileysMedia(descriptor)
       }
 

@@ -82,6 +82,8 @@ export async function replayDeadDeliveries(
         last_error = NULL
     WHERE org_id = ${orgId}::uuid
       AND status = 'dead'
+      -- Retention already erased what it would deliver.
+      AND NOT (payload ? 'redacted')
       ${filterIds}
     RETURNING id
   `)
