@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   assertPublicTarget,
   isPrivateAddress,
@@ -457,5 +457,120 @@ describe('what a failed connection says', () => {
     )
     await expect(failure).rejects.toThrow('down.test')
     await expect(failure).rejects.not.toThrow('127.0.0.1')
+  })
+})
+
+/**
+ * Found by the retest. The pin was a custom `lookup` on the global agent:
+ * keep-alive pooled sockets by host:port, so a later request whose name now
+ * resolved elsewhere was handed the socket already connected to the old,
+ * private address; and the synchronous lookup let a synchronous connect error
+ * (ENETUNREACH) escape as an uncaught 'error' that took the process down.
+ */
+describe('safeFetch: one fresh socket per request, to the judged address', () => {
+  let server: Server
+  let port = 0
+  const seen: string[] = []
+
+  beforeAll(async () => {
+    server = createServer((request, response) => {
+      seen.push(`${request.socket.localAddress} ${request.url}`)
+      response.setHeader('connection', 'keep-alive')
+      response.end('ok')
+    })
+    server.keepAliveTimeout = 30_000
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = (server.address() as AddressInfo).port
+  })
+
+  afterAll(async () => {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  it('does not reuse a pooled socket after the name moved', async () => {
+    const first = await safeFetch(
+      `http://pool.test:${port}/first`,
+      {},
+      {
+        allowPrivate: true,
+        resolve: async () => ['127.0.0.1'],
+      },
+    )
+    await first.text()
+
+    // Same host:port, now answering another address: a pooled socket would
+    // still carry this request to 127.0.0.1.
+    await expect(
+      safeFetch(
+        `http://pool.test:${port}/second`,
+        {},
+        {
+          allowPrivate: true,
+          resolve: async () => ['127.0.0.2'],
+          timeoutMs: 3000,
+        },
+      ),
+    ).rejects.toThrow()
+    expect(seen.some((line) => line.endsWith('/second'))).toBe(false)
+  })
+
+  it('a connection that fails at once is an ordinary error, not a crash', async () => {
+    // A closed port on loopback and an unroutable documentation address: both
+    // must come back as a rejected promise with the host, never kill the process.
+    await expect(
+      safeFetch(
+        'http://closed.test:1/',
+        {},
+        {
+          allowPrivate: true,
+          resolve: async () => ['127.0.0.1'],
+        },
+      ),
+    ).rejects.toThrow('closed.test')
+    await expect(
+      safeFetch(
+        'http://unroutable.test/',
+        {},
+        {
+          allowPrivate: true,
+          resolve: async () => ['2001:db8::1'],
+          timeoutMs: 3000,
+        },
+      ),
+    ).rejects.toThrow()
+  })
+})
+
+describe('how safeFetch opens the connection', () => {
+  /**
+   * The synchronous-lookup crash cannot be produced on every host (it needs a
+   * network with no route to the judged family), so the mechanism is pinned
+   * instead: no custom lookup, the judged IP as the host, no shared agent.
+   */
+  it('connects to the IP literal with its own socket, the name only in Host', async () => {
+    const http = await import('node:http')
+    const spy = vi.spyOn(http.default, 'request')
+    const server = createServer((_request, response) => response.end('ok'))
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    try {
+      const response = await safeFetch(
+        `http://named.test:${port}/x`,
+        {},
+        {
+          allowPrivate: true,
+          resolve: async () => ['127.0.0.1'],
+        },
+      )
+      await response.text()
+      const options = spy.mock.calls.at(-1)?.[0] as unknown as Record<string, unknown>
+      expect(options).toMatchObject({ host: '127.0.0.1', agent: false })
+      expect(options.lookup).toBeUndefined()
+      expect((options.headers as Record<string, string>).host).toBe(`named.test:${port}`)
+    } finally {
+      spy.mockRestore()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })

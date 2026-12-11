@@ -330,51 +330,70 @@ const CROSS_ORIGIN_HEADERS = new Set(['accept', 'content-type', 'user-agent'])
 
 const NULL_BODY = new Set([101, 204, 205, 304])
 
+/** `::ffff:10.0.0.1` and `10.0.0.1` are the same peer. */
+function samePeer(a: string | undefined, b: string): boolean {
+  const strip = (ip: string) => ip.replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '').toLowerCase()
+  return a !== undefined && strip(a) === strip(b)
+}
+
+/** Raised before any byte of the request left: the next judged address may be tried. */
+class ConnectFailure extends Error {
+  constructor(override readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause))
+    this.name = 'ConnectFailure'
+  }
+}
+
 /**
- * One request over a socket that can only reach the addresses already judged.
+ * One request on a fresh socket to one address that was already judged.
  *
- * The name is not resolved again at connect time: `lookup` answers with the
- * checked addresses, so a resolver that says "public" to the check and
- * "127.0.0.1" a moment later never gets the second question. TLS still
- * verifies the certificate against the hostname.
+ * The socket is opened to the IP itself — no name to resolve, so no resolver
+ * a second time, and no custom `lookup` (which, answering synchronously, let a
+ * synchronous connect error such as ENETUNREACH escape as an uncaught 'error'
+ * and kill the process). The hostname still goes in `Host` and, for TLS, in
+ * SNI and in the certificate check. `agent: false` means a socket of its own:
+ * the global agent pools by host:port, and handed a request whose name now
+ * judged public a socket still connected to the old, private address. And the
+ * peer is checked once connected: if it is not the judged address, nothing is
+ * sent.
  */
 function pinnedRequest(
   url: URL,
   init: { method: string; headers: Headers; body?: string | Buffer; signal: AbortSignal },
-  addresses: string[],
+  address: string,
   maxBytes: number | undefined,
 ): Promise<Response> {
   const transport = url.protocol === 'https:' ? https : http
-  const pinned = addresses.map((address) => ({ address, family: isIP(address) }))
+  const hostname = url.hostname.replace(/^\[|\]$/g, '')
+  const headers = Object.fromEntries(init.headers)
+  headers.host = url.host
 
   return new Promise<Response>((resolve, reject) => {
+    let connected = false
     const request = transport.request(
-      url,
       {
+        protocol: url.protocol,
+        host: address,
+        family: isIP(address),
+        port: portOf(url),
+        path: `${url.pathname}${url.search}`,
         method: init.method,
-        headers: Object.fromEntries(init.headers),
+        headers,
         signal: init.signal,
-        lookup: ((
-          _hostname: string,
-          options: { all?: boolean },
-          callback: (error: Error | null, address: unknown, family?: number) => void,
-        ) => {
-          const first = pinned[0]
-          if (options?.all) callback(null, pinned)
-          else callback(null, first?.address, first?.family)
-        }) as never,
+        agent: false,
+        ...(url.protocol === 'https:' && !isIP(hostname) ? { servername: hostname } : {}),
       },
       (response) => {
         const status = response.statusCode ?? 502
-        const headers = new Headers()
+        const responseHeaders = new Headers()
         for (const [name, value] of Object.entries(response.headers)) {
-          if (Array.isArray(value)) for (const v of value) headers.append(name, v)
-          else if (value !== undefined) headers.set(name, value)
+          if (Array.isArray(value)) for (const v of value) responseHeaders.append(name, v)
+          else if (value !== undefined) responseHeaders.set(name, value)
         }
 
         if (NULL_BODY.has(status) || init.method === 'HEAD') {
           response.resume()
-          resolve(new Response(null, { status, headers }))
+          resolve(new Response(null, { status, headers: responseHeaders }))
           return
         }
 
@@ -393,14 +412,47 @@ function pinnedRequest(
         response.on('error', (error) => capped.destroy(error))
         response.pipe(capped)
         resolve(
-          new Response(Readable.toWeb(capped) as unknown as ReadableStream, { status, headers }),
+          new Response(Readable.toWeb(capped) as unknown as ReadableStream, {
+            status,
+            headers: responseHeaders,
+          }),
         )
       },
     )
-    request.on('error', reject)
+
+    request.on('socket', (socket) => {
+      socket.once('connect', () => {
+        connected = true
+        if (!samePeer(socket.remoteAddress, address)) {
+          request.destroy(new Error('The connection did not reach the address that was checked.'))
+        }
+      })
+    })
+    request.on('error', (error) => reject(connected ? error : new ConnectFailure(error)))
     if (init.body !== undefined) request.write(init.body)
     request.end()
   })
+}
+
+/** Tries the judged addresses in order, moving on only while nothing was sent. */
+async function pinnedFetch(
+  url: URL,
+  init: { method: string; headers: Headers; body?: string | Buffer; signal: AbortSignal },
+  addresses: string[],
+  maxBytes: number | undefined,
+): Promise<Response> {
+  let last: unknown = new Error('no address to connect to')
+  for (const address of addresses) {
+    try {
+      return await pinnedRequest(url, init, address, maxBytes)
+    } catch (error) {
+      if (!(error instanceof ConnectFailure) || init.signal.aborted) {
+        throw error instanceof ConnectFailure ? error.cause : error
+      }
+      last = error.cause
+    }
+  }
+  throw last
 }
 
 /**
@@ -440,7 +492,7 @@ export async function safeFetch(
           signal,
           redirect: 'manual',
         })
-      : await pinnedRequest(
+      : await pinnedFetch(
           target.url,
           { method, headers, body, signal },
           target.addresses,
