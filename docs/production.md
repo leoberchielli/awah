@@ -37,9 +37,12 @@ TRUST_PROXY=10.0.0.0/8,172.16.0.0/12
 If someone reaches the application port without going through the proxy, they
 pick their own IP on every request and never hit the rate limit.
 
-**Postgres and Redis off the internet.** `docker-compose.yml` publishes both
-ports to make development easier. In production, remove the `ports` blocks from
-both services.
+**Postgres and Redis off the internet.** `docker-compose.yml` publishes neither,
+and both require a password from `.env` (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`).
+Only the development override publishes them, on 127.0.0.1. An instance created
+before this used the fixed password `awah`: Postgres keeps the password it was
+initialized with, so either set `POSTGRES_PASSWORD=awah` for that volume or
+change it with `ALTER USER awah PASSWORD '…'` before upgrading.
 
 **Internal receivers named exactly.** Webhooks and integrations reach only
 public addresses, checked at every request and pinned to the address that was

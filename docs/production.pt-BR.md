@@ -36,9 +36,12 @@ TRUST_PROXY=10.0.0.0/8,172.16.0.0/12
 lugar. Se alguém alcançar a porta da aplicação sem passar pelo proxy, escolhe o
 próprio IP a cada requisição e nunca bate no rate limit.
 
-**Postgres e Redis fora da internet.** O `docker-compose.yml` publica as duas
-portas para facilitar desenvolvimento. Em produção, remova os blocos `ports` dos
-dois serviços.
+**Postgres e Redis fora da internet.** O `docker-compose.yml` não publica
+nenhum dos dois, e ambos exigem senha vinda do `.env` (`POSTGRES_PASSWORD`,
+`REDIS_PASSWORD`). Só o override de desenvolvimento os publica, em 127.0.0.1.
+Uma instância criada antes disso usava a senha fixa `awah`: o Postgres mantém a
+senha com que foi inicializado, então defina `POSTGRES_PASSWORD=awah` para esse
+volume ou troque-a com `ALTER USER awah PASSWORD '…'` antes de atualizar.
 
 **Receptores internos nomeados com exatidão.** Webhooks e integrações só
 alcançam endereço público, conferido a cada requisição e com a conexão presa ao

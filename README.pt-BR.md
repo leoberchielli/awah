@@ -25,11 +25,19 @@ número"**.
 
 ```bash
 curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose.yml
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
 docker compose up -d
 ```
 
-Depois abra `http://localhost:2900`. Não há arquivo de configuração para
-escrever nem curl para rodar: o painel conduz a primeira organização, o primeiro
+O `.env` guarda segredos gerados na sua máquina — o compose não traz nenhum
+próprio, então nada publicado neste repositório protege os seus dados. Depois
+abra `http://localhost:2900`. Não há mais nada para configurar: o painel conduz a primeira organização, o primeiro
 número e a primeira integração.
 
 ![O painel do AWAH: funil de entrega, vazão, decisões do motor de risco e o
@@ -286,6 +294,16 @@ curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose
 ```
 
 ```bash
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
+```
+
+```bash
 docker compose up -d
 ```
 
@@ -312,7 +330,7 @@ pnpm install
 Suba só as dependências e rode a API no host, com recarga automática:
 
 ```bash
-docker compose up -d postgres redis
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
 ```bash

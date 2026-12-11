@@ -140,15 +140,16 @@ does not.
    `X-Forwarded-For` and slip past the rate limit. Behind a proxy, prefer the
    CIDR list over unrestricted trust.
 
-4. **Use `NODE_ENV=production`.** That is what turns on the `secure` flag of the
-   session cookie. Outside production the cookie travels without it.
+4. **Use `NODE_ENV=production`** — the compose file's default. That is what
+   turns on the `secure` flag of the session cookie and the refusals above.
+   Outside production the cookie travels without it.
 
 5. **Terminate TLS before the API.** AWAH speaks HTTP; HTTPS is spoken by the
    proxy or the load balancer in front of it.
 
-6. **Do not expose Postgres or Redis.** In this repository's
-   `docker-compose.yml` both ports are published to make development easier. In
-   production, take that out.
+6. **Do not expose Postgres or Redis.** This repository's `docker-compose.yml`
+   publishes neither and takes both passwords from `.env`; keep it that way in
+   whatever you deploy with.
 
 7. **Close registration.** `POST /v1/auth/register` already closes itself once an
    organization exists, but check that it does exist before opening the door.

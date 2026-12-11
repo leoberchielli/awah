@@ -136,15 +136,16 @@ Lista mínima. As três primeiras o processo cobra sozinho; as outras não.
    `X-Forwarded-For` e escapar do rate limit. Atrás de proxy, prefira a lista de
    CIDRs à confiança irrestrita.
 
-4. **Use `NODE_ENV=production`.** É o que liga a flag `secure` do cookie de
-   sessão. Fora de produção o cookie viaja sem ela.
+4. **Use `NODE_ENV=production`** — o padrão do compose. É o que liga a flag
+   `secure` do cookie de sessão e as recusas acima. Fora de produção o cookie
+   viaja sem ela.
 
 5. **Termine o TLS antes da API.** O AWAH fala HTTP; quem fala HTTPS é o proxy
    ou o balanceador na frente dele.
 
-6. **Não exponha Postgres nem Redis.** No `docker-compose.yml` deste repositório
-   as duas portas ficam publicadas para facilitar desenvolvimento. Em produção,
-   tire.
+6. **Não exponha Postgres nem Redis.** O `docker-compose.yml` deste repositório
+   não publica nenhum dos dois e tira as duas senhas do `.env`; mantenha assim
+   no que você usar para implantar.
 
 7. **Feche o registro.** `POST /v1/auth/register` já fecha sozinho quando existe
    uma organização, mas confira que ela existe antes de abrir a porta.
