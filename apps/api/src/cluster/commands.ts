@@ -160,6 +160,30 @@ export class CommandBus {
     }
     if (!this.remember(opened.id)) return
 
+    /*
+     * Addressed to the node the sender saw as owner. A sealed command captured
+     * from Redis used to run again on another replica, once the session had
+     * moved there, within the window.
+     */
+    const to = (opened.body as { to?: unknown } | null)?.to
+    if (to !== undefined && to !== this.deps.nodeId) {
+      this.deps.logger.warn({ sessionId }, 'refused a command addressed to another node')
+      return
+    }
+
+    /*
+     * And run once in the whole cluster, not once per process: the id is
+     * claimed in Redis for the life of the window. A replay on any node finds
+     * it taken.
+     */
+    const first = await this.deps.publisher
+      .set(`awah:cmdseen:${opened.id}`, this.deps.nodeId, 'PX', MESSAGE_WINDOW_MS * 2, 'NX')
+      .catch(() => null)
+    if (first !== 'OK') {
+      this.deps.logger.warn({ sessionId }, 'refused a command that already ran')
+      return
+    }
+
     const parsed = commandSchema.safeParse(opened.body)
     if (!parsed.success) {
       this.deps.logger.warn({ sessionId }, 'refused a malformed command')
@@ -233,6 +257,7 @@ export class CommandBus {
       {
         command: input.command,
         orgId: input.orgId,
+        ...(input.ownerNodeId ? { to: input.ownerNodeId } : {}),
         ...(input.payload ? { payload: input.payload } : {}),
       },
       id,

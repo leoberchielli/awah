@@ -331,6 +331,64 @@ describe.skipIf(!hasInfra)('cluster', () => {
       await owner.unclaim(sessionId)
     })
 
+    /**
+     * The window is per cluster, not per process: a command captured from
+     * Redis used to run again on the node that took the session over.
+     */
+    it('a captured command does not run again on another node', async () => {
+      const otherSubscriber = redis.duplicate()
+      await otherSubscriber.ping()
+      const other = new CommandBus({
+        publisher,
+        subscriber: otherSubscriber,
+        nodeId: 'awah-other',
+        logger: silent,
+        signer,
+      })
+      let ranHere = 0
+      let ranThere = 0
+      await owner.claim(sessionId, async () => {
+        ranHere++
+        return { ok: true }
+      })
+      const sealed = signer.seal('command', sessionId, { command: 'stop', orgId: randomUUID() })
+      await publisher.publish(`awah:cmd:${sessionId}`, sealed)
+      await sleep(150)
+      await owner.unclaim(sessionId)
+
+      // The session moved; the same sealed message is published again.
+      await other.claim(sessionId, async () => {
+        ranThere++
+        return { ok: true }
+      })
+      await publisher.publish(`awah:cmd:${sessionId}`, sealed)
+      await sleep(150)
+
+      expect([ranHere, ranThere]).toEqual([1, 0])
+      await other.unclaim(sessionId)
+      await other.close()
+      await otherSubscriber.quit()
+    })
+
+    it('a command addressed to one node is not run by another', async () => {
+      let ran = 0
+      await owner.claim(sessionId, async () => {
+        ran++
+        return { ok: true }
+      })
+      await publisher.publish(
+        `awah:cmd:${sessionId}`,
+        signer.seal('command', sessionId, {
+          command: 'stop',
+          orgId: randomUUID(),
+          to: 'awah-somewhere-else',
+        }),
+      )
+      await sleep(150)
+      expect(ran).toBe(0)
+      await owner.unclaim(sessionId)
+    })
+
     it('refuses a signed command in a shape the handler does not expect', async () => {
       let ran = 0
       await owner.claim(sessionId, async () => {
