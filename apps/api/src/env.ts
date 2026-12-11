@@ -1,5 +1,6 @@
 import { hostname } from 'node:os'
 import { z } from 'zod'
+import { parseApiKey } from './auth/api-key'
 
 /** Accepts the usual spellings of a boolean in an environment variable. */
 const boolish = z
@@ -241,6 +242,23 @@ const envSchema = z.object({
    */
   ALLOW_PRIVATE_INTEGRATION_TARGETS: boolish.default(false),
 
+  // ---- declarative provisioning ----
+  /**
+   * An API key the instance guarantees at boot, for deployments where no one
+   * opens the panel: a pipeline generates the value, hands the same one to the
+   * gateway and to the system that calls it, and both come up ready. Format
+   * `awah_<prefix hex>_<secret>`, secret of at least 32 characters. The key is
+   * stored hashed like any other; the variable is the only clear copy.
+   */
+  AWAH_BOOTSTRAP_API_KEY: optional(z.string().min(1)),
+  AWAH_BOOTSTRAP_API_KEY_ROLE: z.enum(['operator', 'admin']).default('admin'),
+  /** Organization that owns the bootstrap key and webhook; created when missing. */
+  AWAH_BOOTSTRAP_ORG_NAME: z.string().min(2).max(80).default('Default'),
+  /** A webhook the instance guarantees at boot, in the bootstrap organization. */
+  AWAH_BOOTSTRAP_WEBHOOK_URL: optional(z.string().url()),
+  AWAH_BOOTSTRAP_WEBHOOK_SECRET: optional(z.string().min(32, 'use at least 32 characters')),
+  AWAH_BOOTSTRAP_WEBHOOK_EVENTS: z.string().default('message.received,session.status'),
+
   // ---- demo ----
   /**
    * Turns the instance into a public demo.
@@ -314,6 +332,56 @@ const DEV_SECRETS = new Set([
  * Validates the environment once, at boot. Invalid configuration kills the
  * process now instead of turning into an obscure error in the middle of a send.
  */
+const BOOTSTRAP_EVENTS = new Set([
+  '*',
+  'message.received',
+  'message.sent',
+  'message.status',
+  'message.failed',
+  'session.status',
+])
+
+/**
+ * Provisioning settings that only make sense together. Checked at boot so a
+ * typo becomes an error on the first line of the log, not a webhook that never
+ * arrives.
+ */
+function assertBootstrapConfig(env: z.infer<typeof envSchema>): void {
+  const key = env.AWAH_BOOTSTRAP_API_KEY
+  if (key) {
+    const parsed = parseApiKey(key)
+    if (!parsed || parsed.secret.length < 32) {
+      throw new Error(
+        'AWAH_BOOTSTRAP_API_KEY must look like awah_<prefix hex>_<secret>, with a secret of at least 32 characters.',
+      )
+    }
+  }
+
+  const hasUrl = Boolean(env.AWAH_BOOTSTRAP_WEBHOOK_URL)
+  if (hasUrl !== Boolean(env.AWAH_BOOTSTRAP_WEBHOOK_SECRET)) {
+    throw new Error('AWAH_BOOTSTRAP_WEBHOOK_URL and AWAH_BOOTSTRAP_WEBHOOK_SECRET go together.')
+  }
+  if (hasUrl && !key) {
+    throw new Error(
+      'AWAH_BOOTSTRAP_WEBHOOK_URL needs AWAH_BOOTSTRAP_API_KEY: the webhook belongs to the organization the key provisions.',
+    )
+  }
+
+  const unknown = bootstrapWebhookEvents(env.AWAH_BOOTSTRAP_WEBHOOK_EVENTS).filter(
+    (event) => !BOOTSTRAP_EVENTS.has(event),
+  )
+  if (unknown.length > 0) {
+    throw new Error(`AWAH_BOOTSTRAP_WEBHOOK_EVENTS has unknown events: ${unknown.join(', ')}`)
+  }
+}
+
+export function bootstrapWebhookEvents(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((event) => event.trim())
+    .filter(Boolean)
+}
+
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
   const parsed = envSchema.safeParse(source)
 
@@ -328,6 +396,8 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     ...parsed.data,
     NODE_ID: parsed.data.NODE_ID ?? hostname(),
   }
+
+  assertBootstrapConfig(env)
 
   /*
    * A demo with no engine is a login screen over an empty database. Enabling

@@ -1,4 +1,5 @@
 import { buildApp } from './app'
+import { provisionFromEnv } from './bootstrap/provision'
 import type { Env } from './env'
 import { loadEnv } from './env'
 
@@ -40,6 +41,10 @@ function warnAboutExposure(log: WarnLogger, env: Env): void {
 async function main() {
   const env = loadEnv()
   const app = await buildApp(env)
+
+  // Before listening: a caller provisioned by the pipeline must find its key
+  // and webhook in place on the first request.
+  await provisionFromEnv(app.db, env, app.log)
 
   /**
    * Orderly shutdown: stop accepting new connections, drain what is in flight

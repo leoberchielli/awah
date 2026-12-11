@@ -143,6 +143,48 @@ jobs:
         env:
           DATABASE_URL: postgres://awah:awah@localhost:5432/awah
 
+  # Anyone running this gateway hands it the credentials of every WhatsApp
+  # number it holds and a network path to whatever receives its webhooks. A
+  # vulnerable dependency, a committed secret or a known-bad pattern is a risk
+  # for every system downstream, so any one of them fails the build.
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The secret scan reads the whole history: a key deleted in a later
+          # commit is still published.
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # High and critical advisories in anything that ships. Development-only
+      # tooling is left out on purpose: it never reaches the image.
+      - name: Dependency advisories
+        run: pnpm audit --prod --audit-level high
+
+      - name: Secrets in the repository and its history
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.3 \
+            git /repo --no-banner --redact --exit-code 1
+
+      # Static analysis with the rule packs for this stack. `--error` makes any
+      # finding fail the job; a false positive is excluded with a justified
+      # `.semgrepignore` entry, never with an inline suppression.
+      - name: Static analysis
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:1.119.0 \
+            semgrep scan --error --metrics=off \
+              --config p/typescript --config p/nodejs --config p/secrets \
+              --config p/owasp-top-ten --config p/dockerfile
+
   docker:
     name: Docker image
     runs-on: ubuntu-latest
@@ -157,5 +199,19 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: awah-ci:scan
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # The image is what people run, so it is what gets scanned: OS packages
+      # and the Node modules exactly as they were copied in. Only fixable
+      # findings fail the build — an advisory with no released fix is noise the
+      # project cannot act on.
+      - name: Vulnerabilities in the image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: awah-ci:scan
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
