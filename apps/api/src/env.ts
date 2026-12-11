@@ -260,6 +260,14 @@ const envSchema = z.object({
   ALLOW_PRIVATE_INTEGRATION_TARGETS: boolish.default(false),
 
   /**
+   * Key that seals what the replicas exchange through Redis (commands,
+   * replies, the pairing QR). Optional: without it a key is derived from
+   * ENCRYPTION_KEY with HKDF, which every replica already shares. Set it to
+   * rotate the bus key on its own.
+   */
+  CLUSTER_SECRET: optional(z.string().min(32, 'use at least 32 characters')),
+
+  /**
    * Lets `media.url` in a send point at private addresses.
    *
    * A separate switch on purpose. The one above is an administrator's choice

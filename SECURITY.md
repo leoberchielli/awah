@@ -71,9 +71,22 @@ reporting a deliberate decision as a flaw.
 
 ### What is not protected
 
-- **Write access to Postgres or Redis.** Whoever writes to the database controls
-  the gateway. There is no defense against that, and there should not be — treat
-  both as part of the trust surface.
+- **Write access to Postgres.** Whoever writes to the database controls the
+  gateway. There is no defense against that, and there should not be — treat it
+  as part of the trust surface.
+- **Write access to Redis, partly.** What the replicas tell each other through
+  Redis — session commands (stop, logout, pairing code, engine operations),
+  their replies and the cached pairing QR — is sealed with an HMAC under
+  `CLUSTER_SECRET` (or a key derived from `ENCRYPTION_KEY` with HKDF), bound to
+  the session, the command id and a timestamp, refused when replayed, and a
+  reply only counts when it comes from the node the lease names. So a Redis
+  writer cannot run a command, forge an answer or put its own QR on the
+  operator's screen. What stays in Redis unsealed is bookkeeping whose worst
+  case is availability or pacing, not access: the session leases (deleting one
+  makes the owner drop the session and another node take it), the rate-limit
+  counters and the risk engine's send budget (resetting them lets more traffic
+  through, raising the chance of a WhatsApp ban but granting no permission).
+  Keep Redis on a private network with a password; do not expose it.
 - **The encryption key.** `ENCRYPTION_KEY` sits in an environment variable.
   Whoever reads the process environment decrypts the sessions. If that is not
   acceptable in your scenario, the place to solve it is a KMS, and the project

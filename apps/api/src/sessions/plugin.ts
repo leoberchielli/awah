@@ -5,6 +5,7 @@ import { CommandBus } from '../cluster/commands'
 import { FailoverScanner } from '../cluster/failover'
 import { SessionLease } from '../cluster/lease'
 import { QrCache } from '../cluster/qr-cache'
+import { ClusterSigner } from '../cluster/signing'
 import { SessionManager } from './manager'
 
 declare module 'fastify' {
@@ -16,7 +17,8 @@ declare module 'fastify' {
 export const sessionsPlugin = fp(
   async (app: FastifyInstance) => {
     const lease = new SessionLease(app.redis, app.env.NODE_ID, { ttlMs: app.env.LEASE_TTL_MS })
-    const qrCache = new QrCache(app.redis)
+    const signer = ClusterSigner.fromEnv(app.env)
+    const qrCache = new QrCache(app.redis, signer)
 
     /**
      * A dedicated connection for pub/sub: in subscribe mode ioredis refuses
@@ -33,6 +35,7 @@ export const sessionsPlugin = fp(
       subscriber,
       nodeId: app.env.NODE_ID,
       logger: app.log,
+      signer,
       timeoutMs: app.env.COMMAND_TIMEOUT_MS,
     })
 

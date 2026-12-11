@@ -72,9 +72,22 @@ o que é decisão consciente.
 
 ### O que não é protegido
 
-- **Acesso de escrita ao Postgres ou ao Redis.** Quem escreve no banco controla o
-  gateway. Não há defesa contra isso, e não deveria haver — trate os dois como
-  parte da superfície de confiança.
+- **Acesso de escrita ao Postgres.** Quem escreve no banco controla o gateway.
+  Não há defesa contra isso, e não deveria haver — trate-o como parte da
+  superfície de confiança.
+- **Acesso de escrita ao Redis, em parte.** O que as réplicas dizem umas às
+  outras pelo Redis — comandos de sessão (parar, deslogar, código de pareamento,
+  operações do motor), as respostas e o QR de pareamento em cache — vai selado
+  com HMAC sob `CLUSTER_SECRET` (ou uma chave derivada da `ENCRYPTION_KEY` por
+  HKDF), amarrado à sessão, ao id do comando e a um carimbo de tempo, recusado
+  se repetido, e uma resposta só vale se vier do nó que a lease aponta. Assim,
+  quem escreve no Redis não executa comando, não forja resposta e não põe o
+  próprio QR na tela do operador. O que fica no Redis sem selo é contabilidade
+  cujo pior caso é disponibilidade ou ritmo, não acesso: as leases das sessões
+  (apagar uma faz o dono largar a sessão e outro nó assumi-la), os contadores do
+  rate limit e o orçamento de envio do motor de risco (zerá-los deixa passar
+  mais tráfego e aumenta a chance de bloqueio no WhatsApp, mas não dá permissão
+  nenhuma). Mantenha o Redis em rede privada e com senha; não o exponha.
 - **A chave de cifragem.** `ENCRYPTION_KEY` fica em variável de ambiente. Quem lê
   o ambiente do processo decifra as sessões. Se isso não for aceitável no seu
   cenário, o lugar de resolver é um KMS, e o projeto ainda não integra nenhum.

@@ -1,4 +1,5 @@
 import type Redis from 'ioredis'
+import type { ClusterSigner } from './signing'
 
 /**
  * Pairing QR shared across replicas.
@@ -12,10 +13,16 @@ import type Redis from 'ioredis'
  *
  * The short TTL makes sure the QR of an already-paired session is not still
  * available after it stopped being valid.
+ *
+ * The value is sealed (`ClusterSigner`). Unsealed, anyone who could write to
+ * Redis kept replacing it with the QR of their own companion device: the
+ * operator scanned what the panel showed and linked the attacker to the
+ * number, with every message after that readable and sendable by them.
  */
 export class QrCache {
   constructor(
     private readonly redis: Redis,
+    private readonly signer: ClusterSigner,
     private readonly ttlSeconds = 90,
   ) {}
 
@@ -24,11 +31,23 @@ export class QrCache {
   }
 
   async publish(sessionId: string, qr: string): Promise<void> {
-    await this.redis.set(this.key(sessionId), qr, 'EX', this.ttlSeconds)
+    await this.redis.set(
+      this.key(sessionId),
+      this.signer.seal('qr', sessionId, { qr }),
+      'EX',
+      this.ttlSeconds,
+    )
   }
 
+  /** Null when there is no QR, or when what is there was not sealed by a replica. */
   async read(sessionId: string): Promise<string | null> {
-    return this.redis.get(this.key(sessionId))
+    const opened = this.signer.open(await this.redis.get(this.key(sessionId)), {
+      kind: 'qr',
+      sessionId,
+      maxAgeMs: this.ttlSeconds * 1000,
+    })
+    const qr = (opened?.body as { qr?: unknown } | undefined)?.qr
+    return typeof qr === 'string' ? qr : null
   }
 
   /** Called on pairing or shutting down: the code stopped being valid. */

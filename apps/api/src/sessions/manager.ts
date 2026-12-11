@@ -533,6 +533,7 @@ export class SessionManager {
     const response = await this.deps.commands.send({
       sessionId,
       orgId,
+      ownerNodeId: owner,
       command: options?.logout ? 'logout' : 'stop',
     })
 
@@ -559,6 +560,7 @@ export class SessionManager {
     const response = await this.deps.commands.send({
       sessionId,
       orgId,
+      ownerNodeId: owner,
       command: 'pairing-code',
       payload: { phoneNumber },
     })
@@ -624,6 +626,7 @@ export class SessionManager {
     const response = await this.deps.commands.send({
       sessionId,
       orgId,
+      ownerNodeId: owner,
       command: 'engine',
       payload: op as unknown as Record<string, unknown>,
     })
