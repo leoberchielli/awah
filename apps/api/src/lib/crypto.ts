@@ -19,7 +19,7 @@ const TAG_BYTES = 16
  */
 export function encrypt(plaintext: string, key: Buffer): string {
   const iv = randomBytes(IV_BYTES)
-  const cipher = createCipheriv(ALGORITHM, key, iv)
+  const cipher = createCipheriv(ALGORITHM, key, iv, { authTagLength: TAG_BYTES })
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
   const tag = cipher.getAuthTag()
 
@@ -45,7 +45,8 @@ export function decrypt(payload: string, key: Buffer): string {
     throw new Error('malformed encrypted payload')
   }
 
-  const decipher = createDecipheriv(ALGORITHM, key, iv)
+  // The tag length pinned: GCM would otherwise accept a truncated tag.
+  const decipher = createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_BYTES })
   decipher.setAuthTag(tag)
 
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')

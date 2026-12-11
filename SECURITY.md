@@ -132,8 +132,8 @@ does not.
    ```
 
 2. **Set `METRICS_TOKEN`.** Without it, `/metrics` hands message volume, session
-   count and operational health to anyone who can reach the port. The API warns
-   at boot when it is missing.
+   count and operational health to anyone who can reach the port. Under
+   `NODE_ENV=production` the API refuses to start without it.
 
 3. **Configure `TRUST_PROXY` for your topology.** The default is `false`.
    Turning it on with no proxy in front lets any client pick its own IP via

@@ -8,6 +8,7 @@ import { randomToken } from '../../lib/crypto'
 import { forbidden, notFound } from '../../lib/errors'
 import { assertPublicTarget, targetPolicy } from '../../lib/net-guard'
 import { replayDeadDeliveries, WEBHOOK_EVENTS } from '../../webhooks/emit'
+import { sealWebhookSecret } from '../../webhooks/secret'
 
 const webhookSchema = z.object({
   id: z.string(),
@@ -45,6 +46,7 @@ function assertSubscribable(auth: AuthContext, wanted: string[] | null | undefin
 
 export async function webhookRoutes(app: FastifyInstance) {
   const route = app.withTypeProvider<ZodTypeProvider>()
+  const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
 
   route.get(
     '/v1/webhooks',
@@ -104,7 +106,7 @@ export async function webhookRoutes(app: FastifyInstance) {
         .values({
           orgId: auth.orgId,
           url: request.body.url,
-          secret,
+          secret: sealWebhookSecret(secret, encryptionKey),
           events: request.body.events,
           sessionScope: request.body.sessionScope ?? null,
         })

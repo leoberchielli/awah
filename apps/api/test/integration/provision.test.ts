@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { buildApp } from '../../src/app'
 import { provisionFromEnv } from '../../src/bootstrap/provision'
 import { type Env, loadEnv } from '../../src/env'
+import { openWebhookSecret } from '../../src/webhooks/secret'
 
 const hasInfra = Boolean(process.env.DATABASE_URL)
 const silent = { info: () => {} }
@@ -89,7 +90,11 @@ describe.skipIf(!hasInfra)('declarative provisioning', () => {
       .select({ secret: schema.webhooks.secret })
       .from(schema.webhooks)
       .where(eq(schema.webhooks.url, 'http://app:3000/api/webhooks/whatsapp'))
-    expect(hook?.secret).toBe(rotated)
+    // Sealed at rest, and the sealed value opens to the rotated secret.
+    expect(hook?.secret).not.toBe(rotated)
+    expect(
+      openWebhookSecret(hook?.secret as string, Buffer.from(app.env.ENCRYPTION_KEY, 'base64')),
+    ).toBe(rotated)
   })
 
   /** Overwriting would hand an existing key's identity to whoever set the variable. */

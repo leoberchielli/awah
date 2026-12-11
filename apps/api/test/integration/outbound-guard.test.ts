@@ -143,6 +143,7 @@ describe.skipIf(!hasInfra)('outbound requests check their destination when they 
 
     const dispatcher = new WebhookDispatcher({
       db: app.db,
+      encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
       logger: quiet,
       intervalMs: 10,
       batchSize: 50,

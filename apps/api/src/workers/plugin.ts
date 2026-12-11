@@ -299,6 +299,7 @@ export const workersPlugin = fp(
 
     const webhooks = new WebhookDispatcher({
       db: app.db,
+      encryptionKey,
       logger: app.log,
       intervalMs: app.env.WEBHOOK_POLL_MS,
       batchSize: app.env.WEBHOOK_BATCH_SIZE,

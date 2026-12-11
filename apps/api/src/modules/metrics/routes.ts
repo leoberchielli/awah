@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { type AuthContext, requireAuth } from '../../auth/plugin'
+import { safeEqual } from '../../lib/crypto'
 import { badRequest, unauthorized } from '../../lib/errors'
 import { MetricsRepository } from '../../repos/metrics'
 
@@ -66,7 +67,7 @@ export async function metricsRoutes(app: FastifyInstance) {
         tags: ['system'],
         summary: 'Metrics in Prometheus format',
         description:
-          'Protected by METRICS_TOKEN when set. Without the token configured, it answers any request — acceptable on a closed network, risky anywhere else.',
+          'Protected by METRICS_TOKEN, which production requires. Without the token (development only), it answers any request.',
         hide: true,
       },
     },
@@ -75,7 +76,9 @@ export async function metricsRoutes(app: FastifyInstance) {
       if (expected) {
         const header = request.headers.authorization
         const received = header?.startsWith('Bearer ') ? header.slice(7) : null
-        if (received !== expected) throw unauthorized('Invalid metrics token.')
+        if (!received || !safeEqual(received, expected)) {
+          throw unauthorized('Invalid metrics token.')
+        }
       }
 
       await app.metrics.collect(app.db, app.sessions.activeSessionIds().length)

@@ -55,6 +55,13 @@ function statusCodeOf(error: unknown): number | undefined {
   return undefined
 }
 
+/** The caller's x-request-id when it is a short plain token, a fresh UUID otherwise. */
+export function requestIdFrom(given: string | string[] | undefined): string {
+  return typeof given === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(given)
+    ? given
+    : crypto.randomUUID()
+}
+
 export async function buildApp(env: Env): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
@@ -72,8 +79,13 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
      */
     trustProxy: env.TRUST_PROXY,
     bodyLimit: env.BODY_LIMIT_BYTES,
-    // The gateway often sits behind a proxy; ids of our own would break the trail.
-    genReqId: (req) => (req.headers['x-request-id'] as string | undefined) ?? crypto.randomUUID(),
+    /*
+     * The gateway often sits behind a proxy; ids of our own would break the
+     * trail. But the header is the client's to choose, so only a short, plain
+     * token is taken — anything else would let a caller forge or flood the
+     * correlation ids in the logs.
+     */
+    genReqId: (req) => requestIdFrom(req.headers['x-request-id']),
   })
 
   app.setValidatorCompiler(validatorCompiler)

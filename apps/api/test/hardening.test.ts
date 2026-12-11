@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { requestIdFrom } from '../src/app'
 import { loadEnv } from '../src/env'
 
 const BASE = {
@@ -12,6 +13,7 @@ const BASE = {
 const OWN_SECRETS = {
   ENCRYPTION_KEY: Buffer.from('a'.repeat(32)).toString('base64'),
   COOKIE_SECRET: 'x'.repeat(48),
+  METRICS_TOKEN: 'm'.repeat(32),
 }
 
 /**
@@ -182,5 +184,25 @@ describe('published secrets in production', () => {
     ]) {
       expect(() => loadEnv({ ...production, ENCRYPTION_KEY: spelling }), spelling).toThrow()
     }
+  })
+})
+
+describe('METRICS_TOKEN in production', () => {
+  /** Without it, /metrics hands per-session counters of every org to anyone who reaches it. */
+  it('is required', () => {
+    const { METRICS_TOKEN: _, ...withoutToken } = OWN_SECRETS
+    expect(() => loadEnv({ ...BASE, ...withoutToken, NODE_ENV: 'production' })).toThrow(
+      'METRICS_TOKEN is required',
+    )
+  })
+})
+
+describe('x-request-id', () => {
+  it('keeps a plain token from the proxy and replaces anything else', () => {
+    expect(requestIdFrom('abc-123:edge.1')).toBe('abc-123:edge.1')
+    for (const forged of ['a'.repeat(129), 'x\nlevel=50 msg=forged', 'a b', '', undefined]) {
+      expect(requestIdFrom(forged)).toMatch(/^[0-9a-f-]{36}$/)
+    }
+    expect(requestIdFrom(['a', 'b'])).toMatch(/^[0-9a-f-]{36}$/)
   })
 })

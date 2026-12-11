@@ -128,8 +128,8 @@ Lista mínima. As três primeiras o processo cobra sozinho; as outras não.
    ```
 
 2. **Defina `METRICS_TOKEN`.** Sem ele, `/metrics` entrega volume de mensagens,
-   número de sessões e saúde da operação a quem alcançar a porta. A API avisa no
-   boot quando ele falta.
+   número de sessões e saúde da operação a quem alcançar a porta. Com
+   `NODE_ENV=production` a API não sobe sem ele.
 
 3. **Configure `TRUST_PROXY` conforme a sua topologia.** O padrão é `false`.
    Ligar sem proxy na frente deixa qualquer cliente escolher o próprio IP por

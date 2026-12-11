@@ -3,10 +3,13 @@ import { exponentialBackoff } from '../lib/backoff'
 import { AppError } from '../lib/errors'
 import { safeFetch, type TargetPolicy } from '../lib/net-guard'
 import type { ManagerLogger } from '../sessions/manager'
+import { openWebhookSecret } from './secret'
 import { SIGNATURE_HEADER, sign, TIMESTAMP_HEADER } from './signature'
 
 export interface WebhookDispatcherDeps {
   db: Database
+  /** Opens the signing secrets, sealed at rest. */
+  encryptionKey: Buffer
   logger: ManagerLogger
   intervalMs: number
   batchSize: number
@@ -130,7 +133,7 @@ export class WebhookDispatcher {
       return {
         id: String(r.id),
         url: String(r.url),
-        secret: String(r.secret),
+        secret: openWebhookSecret(String(r.secret), this.deps.encryptionKey),
         eventType: String(r.event_type),
         payload: r.payload,
         attempts: Number(r.attempts),

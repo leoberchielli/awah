@@ -4,6 +4,7 @@ import { bootstrapWebhookEvents, type Env } from '../env'
 import { hashToken, safeEqual } from '../lib/crypto'
 import { assertPublicTarget, targetPolicy } from '../lib/net-guard'
 import { slugify } from '../lib/slug'
+import { openWebhookSecret, sealWebhookSecret } from '../webhooks/secret'
 
 interface ProvisionLogger {
   info: (obj: object, msg: string) => void
@@ -111,6 +112,7 @@ export async function provisionFromEnv(
     }
 
     let webhook: ProvisionResult['webhook'] = 'none'
+    const key = Buffer.from(env.ENCRYPTION_KEY, 'base64')
     if (webhookUrl && env.AWAH_BOOTSTRAP_WEBHOOK_SECRET) {
       const events = bootstrapWebhookEvents(env.AWAH_BOOTSTRAP_WEBHOOK_EVENTS)
       const [hook] = await tx
@@ -129,13 +131,13 @@ export async function provisionFromEnv(
         await tx.insert(schema.webhooks).values({
           orgId,
           url: webhookUrl,
-          secret: env.AWAH_BOOTSTRAP_WEBHOOK_SECRET,
+          secret: sealWebhookSecret(env.AWAH_BOOTSTRAP_WEBHOOK_SECRET, key),
           events,
         })
         webhook = 'created'
       } else {
         const same =
-          safeEqual(hook.secret, env.AWAH_BOOTSTRAP_WEBHOOK_SECRET) &&
+          safeEqual(openWebhookSecret(hook.secret, key), env.AWAH_BOOTSTRAP_WEBHOOK_SECRET) &&
           hook.active &&
           hook.sessionScope === null &&
           hook.events.join(',') === events.join(',')
@@ -147,7 +149,7 @@ export async function provisionFromEnv(
           await tx
             .update(schema.webhooks)
             .set({
-              secret: env.AWAH_BOOTSTRAP_WEBHOOK_SECRET,
+              secret: sealWebhookSecret(env.AWAH_BOOTSTRAP_WEBHOOK_SECRET, key),
               events,
               active: true,
               sessionScope: null,

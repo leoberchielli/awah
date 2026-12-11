@@ -154,8 +154,12 @@ describe('private destinations', () => {
 
   it('reads the allowlist as exact host:port pairs and refuses anything wider', () => {
     expect(
-      loadEnv({ ...valid, NODE_ENV: 'production', PRIVATE_TARGET_ALLOWLIST: 'app:3000' })
-        .PRIVATE_TARGET_ALLOWLIST,
+      loadEnv({
+        ...valid,
+        NODE_ENV: 'production',
+        METRICS_TOKEN: 'm'.repeat(32),
+        PRIVATE_TARGET_ALLOWLIST: 'app:3000',
+      }).PRIVATE_TARGET_ALLOWLIST,
     ).toEqual([{ host: 'app', port: 3000 }])
     expect(() => loadEnv({ ...valid, PRIVATE_TARGET_ALLOWLIST: '*:3000' })).toThrow()
     expect(() => loadEnv({ ...valid, PRIVATE_TARGET_ALLOWLIST: '10.0.0.0/8' })).toThrow()

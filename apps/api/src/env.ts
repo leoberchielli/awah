@@ -548,5 +548,19 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     }
   }
 
+  /*
+   * Without the token, /metrics hands per-session counters of every org —
+   * session ids included — to anyone who reaches the port.
+   */
+  if (env.NODE_ENV === 'production' && !env.METRICS_TOKEN && !env.DEMO_MODE) {
+    throw new Error(
+      [
+        'METRICS_TOKEN is required in production.',
+        'Without it /metrics answers anyone who reaches the port with message volume and',
+        'per-session counters. Generate one: openssl rand -hex 24',
+      ].join('\n'),
+    )
+  }
+
   return env
 }
