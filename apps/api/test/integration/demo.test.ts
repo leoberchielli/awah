@@ -217,4 +217,23 @@ describe.skipIf(!hasInfra)('public demo', () => {
     expect(response.statusCode).toBe(403)
     expect(response.json().error.message).toContain('demo')
   })
+
+  /** The router decodes and the uuid param ignores case; the guard has to agree with it. */
+  it('is not fooled by another spelling of the same route', async () => {
+    const upper = await app.inject({
+      method: 'PATCH',
+      url: `/v1/org/members/${DEMO_USER_ID.toUpperCase()}`,
+      headers: { cookie },
+      payload: { role: 'viewer' },
+    })
+    expect(upper.statusCode).toBe(403)
+
+    const encoded = await app.inject({
+      method: 'POST',
+      url: '/v1/%73essions',
+      headers: { cookie },
+      payload: { name: 'real-number', engine: 'baileys' },
+    })
+    expect(encoded.statusCode).toBe(403)
+  })
 })

@@ -13,9 +13,30 @@ const valid = {
   COOKIE_SECRET: randomBytes(48).toString('base64'),
 }
 
-/** Only the three fields the guard reads. */
+/** The route patterns the guard cares about, as Fastify's router would match them. */
+const ROUTES: Array<[RegExp, string, string?]> = [
+  [/^\/v1\/org$/, '/v1/org'],
+  [/^\/v1\/org\/members\/([^/]+)$/, '/v1/org/members/:userId', 'userId'],
+  [/^\/v1\/sessions$/, '/v1/sessions'],
+  [/^\/v1\/sessions\/([^/]+)\/credentials$/, '/v1/sessions/:id/credentials', 'id'],
+]
+
+/** What the guard reads: method, body, and the matched route with decoded params. */
 function request(method: string, url: string, body?: unknown): FastifyRequest {
-  return { method, url, body } as FastifyRequest
+  const path = decodeURIComponent(url.split('?')[0] ?? url).replace(/\/+$/, '')
+  for (const [pattern, route, param] of ROUTES) {
+    const match = pattern.exec(path)
+    if (match) {
+      return {
+        method,
+        url,
+        body,
+        routeOptions: { url: route },
+        params: param ? { [param]: match[1] } : {},
+      } as unknown as FastifyRequest
+    }
+  }
+  return { method, url, body, routeOptions: { url: path }, params: {} } as unknown as FastifyRequest
 }
 
 describe('demo mode in the environment', () => {
@@ -108,6 +129,20 @@ describe('what a visitor to the demo cannot do', () => {
     )
     expect(
       demoRefusalFor(request('PUT', '/v1/sessions/8a7b/credentials', { token: 'x' })),
+    ).not.toBeNull()
+  })
+
+  /**
+   * Other spellings of the same resource. The router decodes `%73` and the
+   * uuid param accepts upper case; the guard used to compare the raw URL.
+   */
+  it('is not fooled by another spelling of the same route', () => {
+    expect(
+      demoRefusalFor(request('DELETE', `/v1/org/members/${DEMO_USER_ID.toUpperCase()}`)),
+    ).not.toBeNull()
+    expect(demoRefusalFor(request('POST', '/v1/%73essions', { engine: 'baileys' }))).not.toBeNull()
+    expect(
+      demoRefusalFor(request('PUT', '/v1/sessions/8a7b/%63redentials', { token: 'x' })),
     ).not.toBeNull()
   })
 

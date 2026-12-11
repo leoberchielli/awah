@@ -155,3 +155,32 @@ describe('request body ceiling', () => {
     expect(() => loadEnv({ ...BASE, BODY_LIMIT_BYTES: '999999999' })).toThrow(/BODY_LIMIT_BYTES/)
   })
 })
+
+describe('published secrets in production', () => {
+  const production = { ...BASE, ...OWN_SECRETS, NODE_ENV: 'production' }
+
+  /** docker-compose.demo.yml publishes these on purpose; only a demo may run on them. */
+  it('refuses the demo secrets outside a demo', () => {
+    expect(() =>
+      loadEnv({ ...production, ENCRYPTION_KEY: 'YXdhaC1kZW1vLWtleS1wdWJsaWMtbm90LXNlY3JldCE=' }),
+    ).toThrow('ENCRYPTION_KEY')
+    expect(() =>
+      loadEnv({ ...production, COOKIE_SECRET: 'awah-demo-cookie-secret-published-on-purpose' }),
+    ).toThrow('COOKIE_SECRET')
+  })
+
+  /**
+   * Node decodes base64 leniently, and the published key minus its `=` or
+   * plus a newline was the same key under another string — which an exact
+   * string comparison let through.
+   */
+  it('refuses another spelling of a published key', () => {
+    for (const spelling of [
+      'YXdhaC1kZXYta2V5LW5vdC1mb3ItcHJvZHVjdGlvbiE',
+      'YXdhaC1kZXYta2V5LW5vdC1mb3ItcHJvZHVjdGlvbiE=\n',
+      'A'.repeat(43),
+    ]) {
+      expect(() => loadEnv({ ...production, ENCRYPTION_KEY: spelling }), spelling).toThrow()
+    }
+  })
+})

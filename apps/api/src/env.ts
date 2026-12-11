@@ -24,14 +24,17 @@ const boolish = z
 const optional = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), schema.optional())
 
+/*
+ * Canonical base64 only. Node decodes leniently — a missing `=`, a trailing
+ * newline, stray characters — so several spellings were the same key, and the
+ * check against the published development keys, an exact string match, let
+ * them through in production.
+ */
 const base64Key = (bytes: number) =>
   z.string().refine((v) => {
-    try {
-      return Buffer.from(v, 'base64').length === bytes
-    } catch {
-      return false
-    }
-  }, `must be ${bytes} bytes encoded in base64 (openssl rand -base64 ${bytes})`)
+    const decoded = Buffer.from(v, 'base64')
+    return decoded.length === bytes && decoded.toString('base64') === v
+  }, `must be ${bytes} bytes encoded in canonical base64 (openssl rand -base64 ${bytes})`)
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -370,6 +373,26 @@ const DEV_SECRETS = new Set([
 ])
 
 /**
+ * The public demo's secrets, published on purpose in docker-compose.demo.yml.
+ * Accepted only by an instance that declares itself a demo.
+ */
+const DEMO_SECRETS = new Set([
+  'YXdhaC1kZW1vLWtleS1wdWJsaWMtbm90LXNlY3JldCE=',
+  'awah-demo-cookie-secret-published-on-purpose',
+])
+
+/** Compares keys by their bytes, so another spelling of a published key is still it. */
+const sameKeyBytes = (a: string, b: string) =>
+  Buffer.from(a, 'base64').equals(Buffer.from(b, 'base64'))
+
+function isPublished(name: 'ENCRYPTION_KEY' | 'COOKIE_SECRET', value: string, demo: boolean) {
+  const published = demo ? [...DEV_SECRETS] : [...DEV_SECRETS, ...DEMO_SECRETS]
+  return published.some((secret) =>
+    name === 'ENCRYPTION_KEY' ? sameKeyBytes(value, secret) : value.trim() === secret,
+  )
+}
+
+/**
  * Validates the environment once, at boot. Invalid configuration kills the
  * process now instead of turning into an obscure error in the middle of a send.
  */
@@ -491,7 +514,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
         ['COOKIE_SECRET', env.COOKIE_SECRET],
       ] as const
     )
-      .filter(([, value]) => DEV_SECRETS.has(value))
+      .filter(([name, value]) => isPublished(name, value, env.DEMO_MODE))
       .map(([name]) => name)
 
     /*
