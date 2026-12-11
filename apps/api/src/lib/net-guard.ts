@@ -324,6 +324,11 @@ export interface SafeFetchOptions extends TargetCheckOptions {
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
+/**
+ * A response dropped without reading its body gives its socket back when it
+ * is collected, as `fetch` does; until then the deadline closes it.
+ */
+const abandoned = new FinalizationRegistry<Readable>((source) => source.destroy())
 /** Backstop for callers without their own deadline; it covers reading the body too. */
 const DEFAULT_DEADLINE_MS = 60_000
 
@@ -372,11 +377,19 @@ function pinnedRequest(
 
   return new Promise<Response>((resolve, reject) => {
     let connected = false
-    let settled = false
-    const settle = (outcome: () => void) => {
-      if (settled) return
-      settled = true
-      outcome()
+    /*
+     * The resolving functions are let go as soon as the promise settles. The
+     * request's listeners outlive it (they live as long as the socket), and
+     * through a resolving function they would hold the promise — and with it
+     * the Response — so an abandoned answer could never be collected and give
+     * its socket back.
+     */
+    let pending: { resolve: (answer: Response) => void; reject: (error: unknown) => void } | null =
+      { resolve, reject }
+    const answerWith = (answer: Response) => {
+      const settle = pending
+      pending = null
+      settle?.resolve(answer)
     }
     /*
      * Every way this can end goes through here, and every one of them leaves
@@ -385,7 +398,9 @@ function pinnedRequest(
      * never an exception in this process or a promise left hanging.
      */
     const fail = (error: unknown) => {
-      settle(() => reject(connected ? error : new ConnectFailure(error)))
+      const settle = pending
+      pending = null
+      settle?.reject(connected ? error : new ConnectFailure(error))
       request.destroy()
     }
 
@@ -418,7 +433,7 @@ function pinnedRequest(
 
           if (NULL_BODY.has(status) || init.method === 'HEAD') {
             response.resume()
-            settle(() => resolve(new Response(null, { status, headers: responseHeaders })))
+            answerWith(new Response(null, { status, headers: responseHeaders }))
             return
           }
 
@@ -438,7 +453,9 @@ function pinnedRequest(
           response.on('aborted', () => capped.destroy(new Error('The response was cut short.')))
           response.pipe(capped)
           const body = toWebStream(capped, response)
-          settle(() => resolve(new Response(body, { status, headers: responseHeaders })))
+          const answer = new Response(body, { status, headers: responseHeaders })
+          abandoned.register(answer, response)
+          answerWith(answer)
         } catch (error) {
           response.destroy()
           fail(error)

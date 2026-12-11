@@ -686,3 +686,86 @@ describe('answers a Response cannot hold', () => {
     }
   })
 })
+
+/** Guard for the deadline after the answer: a body nobody reads does not hold its socket past it. */
+describe('an abandoned response body', () => {
+  it('gives the socket back at the deadline', async () => {
+    const { createServer } = await import('node:http')
+    const server = createServer((_request, response) => {
+      response.writeHead(200)
+      response.write('never finished')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as AddressInfo).port
+    const open = () =>
+      new Promise<number>((resolve, reject) =>
+        server.getConnections((error, count) => (error ? reject(error) : resolve(count))),
+      )
+
+    for (let i = 0; i < 5; i++) {
+      const response = await safeFetch(
+        `http://slow.test:${port}/`,
+        {},
+        {
+          allowPrivate: true,
+          resolve: async () => ['127.0.0.1'],
+          timeoutMs: 300,
+        },
+      )
+      expect(response.ok).toBe(true)
+    }
+    expect(await open()).toBe(5)
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    const left = await open()
+    server.closeAllConnections()
+    server.close()
+    expect(left).toBe(0)
+  })
+
+  /**
+   * Thirty webhook answers never read left thirty sockets open: the request's
+   * listeners held the promise, and through it the Response, for as long as
+   * the socket lived. Dropped now, the Response is collected and the socket goes.
+   */
+  it('gives the socket back when the response is collected', async () => {
+    const { setFlagsFromString } = await import('node:v8')
+    const { runInNewContext } = await import('node:vm')
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc') as () => void
+    const { createServer } = await import('node:http')
+    const server = createServer((_request, response) => {
+      response.writeHead(200)
+      response.write('never finished')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as AddressInfo).port
+    const open = () =>
+      new Promise<number>((resolve, reject) =>
+        server.getConnections((error, count) => (error ? reject(error) : resolve(count))),
+      )
+
+    const drop = async () => {
+      const response = await safeFetch(
+        `http://slow.test:${port}/`,
+        {},
+        {
+          allowPrivate: true,
+          resolve: async () => ['127.0.0.1'],
+        },
+      )
+      return response.ok
+    }
+    for (let i = 0; i < 6; i++) expect(await drop()).toBe(true)
+    expect(await open()).toBe(6)
+    for (let i = 0; i < 6; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      gc()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const left = await open()
+    server.closeAllConnections()
+    server.close()
+    // The very last one may still be held by the current job.
+    expect(left).toBeLessThanOrEqual(1)
+  })
+})
