@@ -276,6 +276,11 @@ migrations 0009–0012 and a maintenance window on large `messages` tables; see
   `OUTBOX_MAX_INFLIGHT_PER_SESSION`); `media.url` downloads have their own
   15 s deadline (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` needs the admin
   role and is logged.
+- Integration calls on incoming messages bounded on the node and per
+  organization, with a bounded wait queue and a per-call deadline
+  (`INTEGRATION_MAX_INFLIGHT`, `INTEGRATION_MAX_INFLIGHT_PER_ORG`,
+  `INTEGRATION_QUEUE_MAX`, `INTEGRATION_QUEUE_MAX_PER_ORG`,
+  `INTEGRATION_TIMEOUT_MS`).
 
 ### Fixed
 

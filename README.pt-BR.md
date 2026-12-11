@@ -883,6 +883,22 @@ o balanceador escolhesse o nó.
 | `FAILOVER_SCAN_MS` | 10000 | Varredura de sessões órfãs |
 | `COMMAND_TIMEOUT_MS` | 10000 | Espera por resposta de outro nó |
 
+**Limites por tenant.** Uma organização não esgota as vagas de envio, de
+webhook nem as chamadas às integrações de que as outras precisam. As vagas de
+envio e de webhook são divididas igualmente entre as organizações com trabalho,
+e sempre sobra uma para quem chega.
+
+| Variável | Padrão | O que limita |
+| --- | --- | --- |
+| `OUTBOX_MAX_INFLIGHT_PER_ORG` / `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 25 / 10 | Envios em andamento por organização / sessão |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
+| `INTEGRATION_MAX_INFLIGHT` / `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 32 / 8 | Chamadas às integrações em mensagens recebidas, nó / organização |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Mensagens esperando a vez nas integrações; além disso o encaminhamento é descartado e registrado no log |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração |
+
+Detalhes em [docs/production.pt-BR.md](docs/production.pt-BR.md#limites-por-tenant).
+
 ## Arquitetura
 
 ```

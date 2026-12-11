@@ -246,6 +246,10 @@ what a single tenant takes on one node; the defaults suit most installations.
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time; it holds a send slot, so it is short |
 | `WEBHOOK_BATCH_SIZE` | 20 | Webhook deliveries in flight on the node, shared the same way as the send slots |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
+| `INTEGRATION_MAX_INFLIGHT` | 32 | Incoming messages with the integrations (Chatwoot, Typebot, HTTP) at once on the node |
+| `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | The same, per organization |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Messages waiting for a turn; past these the forward is dropped and logged (`integrations busy`) — the message itself is still stored and announced |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each call to an integration; caps the HTTP connector's own `timeoutMs` |
 
 ## What to monitor
 

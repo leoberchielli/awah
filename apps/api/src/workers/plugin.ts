@@ -56,6 +56,13 @@ export const workersPlugin = fp(
       logger: app.log,
       maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
       targets: targetPolicy(app.env),
+      limits: {
+        maxInFlight: app.env.INTEGRATION_MAX_INFLIGHT,
+        maxInFlightPerOrg: app.env.INTEGRATION_MAX_INFLIGHT_PER_ORG,
+        maxQueued: app.env.INTEGRATION_QUEUE_MAX,
+        maxQueuedPerOrg: app.env.INTEGRATION_QUEUE_MAX_PER_ORG,
+        callTimeoutMs: app.env.INTEGRATION_TIMEOUT_MS,
+      },
     })
     app.decorate('integrations', integrations)
 

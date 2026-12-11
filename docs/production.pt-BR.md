@@ -246,6 +246,10 @@ instalações.
 | `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio; ocupa uma vaga, por isso é curto |
 | `WEBHOOK_BATCH_SIZE` | 20 | Entregas de webhook em andamento no nó, divididas como as vagas de envio |
 | `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
+| `INTEGRATION_MAX_INFLIGHT` | 32 | Mensagens recebidas em andamento nas integrações (Chatwoot, Typebot, HTTP) no nó |
+| `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | O mesmo, por organização |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Mensagens esperando a vez; além disso o encaminhamento é descartado e registrado no log (`integrations busy`) — a mensagem em si continua gravada e anunciada |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração; limita o `timeoutMs` do próprio conector HTTP |
 
 ## O que monitorar
 

@@ -908,6 +908,22 @@ operations would work or not depending on which node the load balancer picked.
 | `FAILOVER_SCAN_MS` | 10000 | Sweep for orphaned sessions |
 | `COMMAND_TIMEOUT_MS` | 10000 | Wait for a response from another node |
 
+**Limits per tenant.** One organization cannot use up the send slots, webhook
+slots or integration calls the others need. Send and webhook slots are shared
+equally among the organizations with work, with one always free for a
+newcomer.
+
+| Variable | Default | What it bounds |
+| --- | --- | --- |
+| `OUTBOX_MAX_INFLIGHT_PER_ORG` / `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 25 / 10 | Sends in flight per organization / session |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
+| `INTEGRATION_MAX_INFLIGHT` / `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 32 / 8 | Integration calls on incoming messages, node / organization |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Messages waiting for an integration turn; past these the forward is dropped and logged |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each integration call |
+
+Details in [docs/production.md](docs/production.md#limits-per-tenant).
+
 ## Architecture
 
 ```

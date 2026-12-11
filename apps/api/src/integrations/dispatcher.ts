@@ -46,10 +46,40 @@ export interface IntegrationDispatcherDeps {
    * re-checks for the same reason.
    */
   targets: TargetPolicy
+  /**
+   * How many incoming messages are with the integrations at once — on the
+   * node and per organization — and how many may wait for a turn. Each one
+   * holds a connection and up to a megabyte of answer; with no ceiling, a burst
+   * of messages to a receiver that never answers grew memory without end.
+   */
+  limits?: Partial<IntegrationLimits>
   /** Injectable for tests. */
   chatwootFactory?: (config: ChatwootConfig) => ChatwootClient
   typebotFactory?: (config: TypebotConfig) => TypebotClient
   httpFactory?: (config: HttpConfig) => HttpConnector
+}
+
+export interface IntegrationLimits {
+  maxInFlight: number
+  maxInFlightPerOrg: number
+  /** Messages waiting for a turn, on the node and per organization. */
+  maxQueued: number
+  maxQueuedPerOrg: number
+  /** Deadline of each call to Chatwoot or Typebot; the HTTP connector's own setting is capped by it. */
+  callTimeoutMs: number
+}
+
+const DEFAULT_LIMITS: IntegrationLimits = {
+  maxInFlight: 32,
+  maxInFlightPerOrg: 8,
+  maxQueued: 1000,
+  maxQueuedPerOrg: 100,
+  callTimeoutMs: 10_000,
+}
+
+interface Waiting {
+  orgId: string
+  start: () => void
 }
 
 /** Three attempts over ~7 s cover a container restart on the other side. */
@@ -67,7 +97,72 @@ const RETRY_BASE_MS = 500
  * into Meta.
  */
 export class IntegrationDispatcher {
-  constructor(private readonly deps: IntegrationDispatcherDeps) {}
+  private readonly limits: IntegrationLimits
+  private active = 0
+  private readonly activeByOrg = new Map<string, number>()
+  private readonly waiting: Waiting[] = []
+  private readonly waitingByOrg = new Map<string, number>()
+
+  constructor(private readonly deps: IntegrationDispatcherDeps) {
+    this.limits = { ...DEFAULT_LIMITS, ...deps.limits }
+  }
+
+  /**
+   * A turn with the integrations, or null when there is no room to wait.
+   *
+   * Whoever has room starts at once; the rest wait in arrival order, and a
+   * freed turn goes to the first one whose organization is under its own
+   * ceiling — so one organization's backlog never keeps another waiting.
+   */
+  private async acquire(orgId: string): Promise<(() => void) | null> {
+    const release = () => {
+      this.active -= 1
+      const left = (this.activeByOrg.get(orgId) ?? 1) - 1
+      if (left > 0) this.activeByOrg.set(orgId, left)
+      else this.activeByOrg.delete(orgId)
+      this.wakeNext()
+    }
+    if (this.hasRoom(orgId)) {
+      this.take(orgId)
+      return release
+    }
+    const queuedForOrg = this.waitingByOrg.get(orgId) ?? 0
+    if (
+      this.waiting.length >= this.limits.maxQueued ||
+      queuedForOrg >= this.limits.maxQueuedPerOrg
+    ) {
+      return null
+    }
+    this.waitingByOrg.set(orgId, queuedForOrg + 1)
+    await new Promise<void>((start) => this.waiting.push({ orgId, start }))
+    return release
+  }
+
+  private hasRoom(orgId: string): boolean {
+    return (
+      this.active < this.limits.maxInFlight &&
+      (this.activeByOrg.get(orgId) ?? 0) < this.limits.maxInFlightPerOrg
+    )
+  }
+
+  private take(orgId: string): void {
+    this.active += 1
+    this.activeByOrg.set(orgId, (this.activeByOrg.get(orgId) ?? 0) + 1)
+  }
+
+  private wakeNext(): void {
+    for (let i = 0; i < this.waiting.length && this.active < this.limits.maxInFlight; i++) {
+      const next = this.waiting[i] as Waiting
+      if (!this.hasRoom(next.orgId)) continue
+      this.waiting.splice(i, 1)
+      i -= 1
+      const queued = (this.waitingByOrg.get(next.orgId) ?? 1) - 1
+      if (queued > 0) this.waitingByOrg.set(next.orgId, queued)
+      else this.waitingByOrg.delete(next.orgId)
+      this.take(next.orgId)
+      next.start()
+    }
+  }
 
   /**
    * Never lets a failure escape.
@@ -94,7 +189,32 @@ export class IntegrationDispatcher {
       )
       return
     }
+    if (integrations.length === 0) return
 
+    const release = await this.acquire(message.orgId)
+    if (!release) {
+      // Dropped, and said so: the message itself is stored and announced; only the forward is lost.
+      this.deps.logger.warn(
+        {
+          orgId: message.orgId,
+          sessionId: message.sessionId,
+          engineMessageId: message.engineMessageId,
+        },
+        'integrations busy: incoming message not forwarded',
+      )
+      return
+    }
+    try {
+      await this.forward(message, integrations)
+    } finally {
+      release()
+    }
+  }
+
+  private async forward(
+    message: IncomingMessage,
+    integrations: LoadedIntegration[],
+  ): Promise<void> {
     for (const integration of integrations) {
       try {
         if (integration.row.kind === 'chatwoot') {
@@ -296,15 +416,22 @@ export class IntegrationDispatcher {
   }
 
   private createChatwoot(config: ChatwootConfig): ChatwootClient {
-    return this.deps.chatwootFactory?.(config) ?? new ChatwootClient(config, this.deps.targets)
+    return (
+      this.deps.chatwootFactory?.(config) ??
+      new ChatwootClient(config, { ...this.deps.targets, timeoutMs: this.limits.callTimeoutMs })
+    )
   }
 
   private createTypebot(config: TypebotConfig): TypebotClient {
-    return this.deps.typebotFactory?.(config) ?? new TypebotClient(config, this.deps.targets)
+    return (
+      this.deps.typebotFactory?.(config) ??
+      new TypebotClient(config, { ...this.deps.targets, timeoutMs: this.limits.callTimeoutMs })
+    )
   }
 
   private createHttp(config: HttpConfig): HttpConnector {
-    return this.deps.httpFactory?.(config) ?? new HttpConnector(config, this.deps.targets)
+    const capped = { ...config, timeoutMs: Math.min(config.timeoutMs, this.limits.callTimeoutMs) }
+    return this.deps.httpFactory?.(config) ?? new HttpConnector(capped, this.deps.targets)
   }
 }
 

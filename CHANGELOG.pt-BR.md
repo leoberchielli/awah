@@ -277,6 +277,11 @@ réplicas antes das migrações 0009–0012 e janela de manutenção em tabelas
   `OUTBOX_MAX_INFLIGHT_PER_SESSION`); download de `media.url` com prazo próprio
   de 15 s (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` exige papel admin e
   vai para o log.
+- Chamadas às integrações em mensagens recebidas limitadas no nó e por
+  organização, com fila de espera limitada e prazo por chamada
+  (`INTEGRATION_MAX_INFLIGHT`, `INTEGRATION_MAX_INFLIGHT_PER_ORG`,
+  `INTEGRATION_QUEUE_MAX`, `INTEGRATION_QUEUE_MAX_PER_ORG`,
+  `INTEGRATION_TIMEOUT_MS`).
 
 ### Corrigido
 

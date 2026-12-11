@@ -222,6 +222,16 @@ const envSchema = z.object({
   OUTBOX_MAX_INFLIGHT_PER_ORG: z.coerce.number().int().positive().max(1000).default(25),
   OUTBOX_MAX_INFLIGHT_PER_SESSION: z.coerce.number().int().positive().max(1000).default(10),
 
+  // ---- integrations (Chatwoot, Typebot, HTTP) on incoming messages ----
+  /** Incoming messages with the integrations at once, on the node and per organization. */
+  INTEGRATION_MAX_INFLIGHT: z.coerce.number().int().positive().max(1000).default(32),
+  INTEGRATION_MAX_INFLIGHT_PER_ORG: z.coerce.number().int().positive().max(1000).default(8),
+  /** Messages waiting for a turn; past these the forward is dropped and logged. */
+  INTEGRATION_QUEUE_MAX: z.coerce.number().int().positive().max(100_000).default(1000),
+  INTEGRATION_QUEUE_MAX_PER_ORG: z.coerce.number().int().positive().max(100_000).default(100),
+  /** Deadline of each call to an integration; caps the HTTP connector's own setting. */
+  INTEGRATION_TIMEOUT_MS: z.coerce.number().int().min(500).max(60_000).default(10_000),
+
   /** How often to purge content the retention policy has expired. */
   RETENTION_SWEEP_MS: z.coerce.number().int().positive().default(600_000),
 
