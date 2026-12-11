@@ -4,6 +4,7 @@ import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { requireAuth } from '../../auth/plugin'
+import { scopeCondition } from '../../auth/scope'
 import { badRequest, notFound } from '../../lib/errors'
 import {
   contentInputSchema,
@@ -167,7 +168,9 @@ export async function messageRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      const items = await new OutboxRepository(app.db, auth.orgId).list(request.query)
+      const items = await new OutboxRepository(app.db, auth.orgId, auth.sessionScope).list(
+        request.query,
+      )
       return { items }
     },
   )
@@ -185,7 +188,9 @@ export async function messageRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      const row = await new OutboxRepository(app.db, auth.orgId).findById(request.params.id)
+      const row = await new OutboxRepository(app.db, auth.orgId, auth.sessionScope).findById(
+        request.params.id,
+      )
       if (!row) throw notFound('Send not found.')
       return row
     },
@@ -206,7 +211,9 @@ export async function messageRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      const revived = await new OutboxRepository(app.db, auth.orgId).retry(request.params.id)
+      const revived = await new OutboxRepository(app.db, auth.orgId, auth.sessionScope).retry(
+        request.params.id,
+      )
       if (!revived) {
         throw notFound('Send not found in the dead queue.')
       }
@@ -267,6 +274,8 @@ export async function messageRoutes(app: FastifyInstance) {
     async (request) => {
       const auth = requireAuth(request)
       const conditions = [eq(schema.messages.orgId, auth.orgId)]
+      const scope = scopeCondition(auth, schema.messages.sessionId)
+      if (scope) conditions.push(scope)
 
       if (request.query.sessionId) {
         conditions.push(eq(schema.messages.sessionId, request.query.sessionId))

@@ -1,4 +1,4 @@
-import { and, desc, eq, type RiskAction, schema } from '@awah/db'
+import { and, desc, eq, type RiskAction, type SQL, schema } from '@awah/db'
 import { TenantRepository } from './base'
 
 export interface RiskEventRow {
@@ -47,8 +47,11 @@ export class RiskRepository extends TenantRepository {
     sessionId?: string
     action?: RiskAction
     limit?: number
+    /** Extra condition, e.g. the caller's session scope. */
+    within?: SQL
   }): Promise<RiskEventRow[]> {
     const conditions = [eq(schema.riskEvents.orgId, this.orgId)]
+    if (filter?.within) conditions.push(filter.within)
     if (filter?.sessionId) conditions.push(eq(schema.riskEvents.sessionId, filter.sessionId))
     if (filter?.action) conditions.push(eq(schema.riskEvents.action, filter.action))
 

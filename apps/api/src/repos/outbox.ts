@@ -1,4 +1,4 @@
-import { and, desc, eq, type MessageType, type OutboxStatus, schema, sql } from '@awah/db'
+import { and, desc, eq, inArray, type MessageType, type OutboxStatus, schema, sql } from '@awah/db'
 import { TenantRepository } from './base'
 
 export interface OutboxRow {
@@ -36,6 +36,24 @@ const COLUMNS = {
 }
 
 export class OutboxRepository extends TenantRepository {
+  /**
+   * `sessionScope` of the caller, when it has one: lookups and listings never
+   * return a send of a session outside it.
+   */
+  constructor(
+    db: ConstructorParameters<typeof TenantRepository>[0],
+    orgId: string,
+    private readonly sessionScope: string[] | null = null,
+  ) {
+    super(db, orgId)
+  }
+
+  private inScope() {
+    if (!this.sessionScope) return undefined
+    if (this.sessionScope.length === 0) return sql`false`
+    return inArray(schema.outboxMessages.sessionId, this.sessionScope)
+  }
+
   /**
    * Queues a send.
    *
@@ -95,7 +113,13 @@ export class OutboxRepository extends TenantRepository {
     const [row] = await this.db
       .select(COLUMNS)
       .from(schema.outboxMessages)
-      .where(and(eq(schema.outboxMessages.orgId, this.orgId), eq(schema.outboxMessages.id, id)))
+      .where(
+        and(
+          eq(schema.outboxMessages.orgId, this.orgId),
+          eq(schema.outboxMessages.id, id),
+          this.inScope(),
+        ),
+      )
       .limit(1)
 
     return row ?? null
@@ -107,6 +131,8 @@ export class OutboxRepository extends TenantRepository {
     limit?: number
   }): Promise<OutboxRow[]> {
     const conditions = [eq(schema.outboxMessages.orgId, this.orgId)]
+    const scope = this.inScope()
+    if (scope) conditions.push(scope)
     if (filter?.sessionId) {
       conditions.push(eq(schema.outboxMessages.sessionId, filter.sessionId))
     }
@@ -138,6 +164,7 @@ export class OutboxRepository extends TenantRepository {
           eq(schema.outboxMessages.orgId, this.orgId),
           eq(schema.outboxMessages.id, id),
           eq(schema.outboxMessages.status, 'dead'),
+          this.inScope(),
           // Retention already erased what it would send.
           sql`NOT (${schema.outboxMessages.payload} ? 'redacted')`,
         ),

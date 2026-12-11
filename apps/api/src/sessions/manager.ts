@@ -191,9 +191,11 @@ export class SessionManager {
    * session is pairing on another replica — the pairing request can land on any
    * node.
    */
-  async currentQr(sessionId: string): Promise<string | null> {
-    const local = this.running.get(sessionId)?.adapter.currentQr()
-    if (local) return local
+  async currentQr(orgId: string, sessionId: string): Promise<string | null> {
+    const entry = this.running.get(sessionId)
+    if (entry) return entry.orgId === orgId ? entry.adapter.currentQr() : null
+    // Not running here: only a session of this org may read the shared cache.
+    if (!(await this.repo(orgId).findById(sessionId))) return null
     return this.deps.qrCache.read(sessionId)
   }
 
@@ -205,11 +207,14 @@ export class SessionManager {
    * `desired_state` was left at 'running'.
    */
   async start(orgId: string, sessionId: string): Promise<void> {
+    // Ownership before state: a 409 for another org's session confirmed it exists.
+    if (!(await this.repo(orgId).setDesiredState(sessionId, 'running'))) {
+      throw notFound('Session not found.')
+    }
     if (this.running.has(sessionId)) {
       throw conflict('This session is already running.')
     }
 
-    await this.repo(orgId).setDesiredState(sessionId, 'running')
     await this.launch(orgId, sessionId)
   }
 
@@ -478,8 +483,17 @@ export class SessionManager {
 
   async stop(orgId: string, sessionId: string, options?: { logout?: boolean }): Promise<void> {
     const repoInicial = this.repo(orgId)
-    // The intent is written even if the session runs on another node.
-    await repoInicial.setDesiredState(sessionId, 'stopped')
+    /*
+     * The intent is written even if the session runs on another node — and
+     * it is the ownership check: the effects below key only on the session id,
+     * so a session that is not this org's stops here, refused, instead of
+     * being cleared while the org-scoped writes match nothing.
+     */
+    if (!(await repoInicial.setDesiredState(sessionId, 'stopped'))) {
+      throw notFound('Session not found.')
+    }
+    const running = this.running.get(sessionId)
+    if (running && running.orgId !== orgId) throw notFound('Session not found.')
     await this.deps.qrCache.clear(sessionId)
 
     const entry = this.running.get(sessionId)
@@ -548,7 +562,9 @@ export class SessionManager {
     }
 
     // The receiving node writes the intent, so it holds even if routing fails.
-    await this.repo(orgId).setDesiredState(sessionId, 'stopped')
+    if (!(await this.repo(orgId).setDesiredState(sessionId, 'stopped'))) {
+      throw notFound('Session not found.')
+    }
 
     const response = await this.deps.commands.send({
       sessionId,

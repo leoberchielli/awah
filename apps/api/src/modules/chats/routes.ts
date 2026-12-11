@@ -4,6 +4,7 @@ import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { type AuthContext, requireAuth } from '../../auth/plugin'
+import { loadSession as loadScopedSession } from '../../auth/scope'
 import {
   downloadBaileysMedia,
   isExpiredMediaError,
@@ -14,15 +15,8 @@ import { decrypt, encrypt } from '../../lib/crypto'
 import { AppError, badRequest, conflict, notFound } from '../../lib/errors'
 import { findForRedelivery, messageReceivedPayload } from '../../messaging/inbound'
 import { markAnnounced } from '../../messaging/persistence'
-import { SessionRepository } from '../../repos/sessions'
 import { emitWebhook } from '../../webhooks/emit'
 import { normalizeChatId } from '../messages/routes'
-
-function assertInScope(auth: AuthContext, sessionId: string): void {
-  if (auth.sessionScope && !auth.sessionScope.includes(sessionId)) {
-    throw notFound('Session not found.')
-  }
-}
 
 /**
  * `Content-Disposition` for a name that may not be ASCII.
@@ -71,12 +65,8 @@ export async function chatRoutes(app: FastifyInstance) {
   const route = app.withTypeProvider<ZodTypeProvider>()
   const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
 
-  async function loadSession(auth: AuthContext, sessionId: string) {
-    assertInScope(auth, sessionId)
-    const session = await new SessionRepository(app.db, auth.orgId).findById(sessionId)
-    if (!session) throw notFound('Session not found.')
-    return session
-  }
+  const loadSession = (auth: AuthContext, sessionId: string) =>
+    loadScopedSession(app.db, auth, sessionId)
 
   route.get(
     '/v1/sessions/:id/messages/:messageId/media',

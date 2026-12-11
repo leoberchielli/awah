@@ -1,4 +1,4 @@
-import { and, type Database, eq, schema, sql } from '@awah/db'
+import { and, type Database, eq, type SQL, schema, sql } from '@awah/db'
 
 /** Events AWAH publishes. Subscribing to `*` gets all of them. */
 export const WEBHOOK_EVENTS = [
@@ -63,6 +63,8 @@ export async function replayDeadDeliveries(
   db: Database,
   orgId: string,
   ids?: string[],
+  /** Further limits which deliveries come back, e.g. to a key's session scope. */
+  within?: SQL,
 ): Promise<number> {
   // One parameter per id: interpolating the whole array would make the driver
   // send it as text, and Postgres would refuse with "malformed array literal".
@@ -82,6 +84,7 @@ export async function replayDeadDeliveries(
         last_error = NULL
     WHERE org_id = ${orgId}::uuid
       AND status = 'dead'
+      ${within ? sql`AND ${within}` : sql``}
       -- Retention already erased what it would deliver.
       AND NOT (payload ? 'redacted')
       ${filterIds}

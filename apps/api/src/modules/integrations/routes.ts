@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type { IntegrationKind } from '@awah/db'
+import { type IntegrationKind, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { requireAuth } from '../../auth/plugin'
+import { scopeCondition } from '../../auth/scope'
 import { ChatwootClient, ChatwootError } from '../../integrations/chatwoot/client'
 import {
   type AnyIntegrationConfig,
@@ -168,7 +169,13 @@ export async function integrationRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      return { integrations: await listIntegrations(app.db, auth.orgId) }
+      return {
+        integrations: await listIntegrations(
+          app.db,
+          auth.orgId,
+          scopeCondition(auth, schema.integrations.sessionId),
+        ),
+      }
     },
   )
 
@@ -472,7 +479,8 @@ export async function integrationRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      if (!(await deleteIntegration(app.db, auth.orgId, request.params.id))) {
+      const within = scopeCondition(auth, schema.integrations.sessionId)
+      if (!(await deleteIntegration(app.db, auth.orgId, request.params.id, within))) {
         throw notFound('Integration not found.')
       }
       return reply.code(204).send(null)

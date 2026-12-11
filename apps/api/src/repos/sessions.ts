@@ -119,12 +119,19 @@ export class SessionRepository extends TenantRepository {
       .where(and(eq(schema.sessions.id, id), eq(schema.sessions.orgId, this.orgId)))
   }
 
-  /** Records the operator's intent. Failover only adopts what is 'running'. */
-  async setDesiredState(id: string, desired: DesiredState): Promise<void> {
-    await this.db
+  /**
+   * Records the operator's intent. Failover only adopts what is 'running'.
+   *
+   * False when the session is not this org's: callers refuse instead of
+   * acting on an id whose write silently matched nothing.
+   */
+  async setDesiredState(id: string, desired: DesiredState): Promise<boolean> {
+    const rows = await this.db
       .update(schema.sessions)
       .set({ desiredState: desired, updatedAt: new Date() })
       .where(and(eq(schema.sessions.id, id), eq(schema.sessions.orgId, this.orgId)))
+      .returning({ id: schema.sessions.id })
+    return rows.length > 0
   }
 
   /**
