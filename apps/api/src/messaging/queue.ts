@@ -146,8 +146,11 @@ export async function markSent(
  * from a dead process by the clock alone. Without this, a slow send was handed
  * to another worker while still in flight, and the customer got it twice.
  */
-export async function touchClaim(db: Database, claim: ClaimRef): Promise<void> {
-  await db.execute(sql`UPDATE outbox_messages SET updated_at = now() WHERE ${holds(claim)}`)
+export async function touchClaim(db: Database, claim: ClaimRef): Promise<boolean> {
+  const result = await db.execute(
+    sql`UPDATE outbox_messages SET updated_at = now() WHERE ${holds(claim)} RETURNING id`,
+  )
+  return [...result].length > 0
 }
 
 /**

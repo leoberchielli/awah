@@ -252,12 +252,29 @@ export class OutboxDispatcher {
         await withQuotedBody(this.deps.db, job, content),
         this.deps.media,
       )
+
+      /*
+       * Last word before the message leaves: the claim is confirmed (and
+       * renewed) right here. Checking it only after the send, as before, meant
+       * a claim recovered during the risk engine's wait still sent — and the
+       * attempt that replaced it sent again.
+       */
+      if (!(await touchClaim(this.deps.db, job))) {
+        await this.deps.risk.releaseReservation(job.sessionId, decision, job.chatId)
+        this.deps.logger.warn(
+          { outboxId: job.id },
+          'claim recovered by another attempt before the send; not sending',
+        )
+        return
+      }
+
       const result = await adapter.send(job.chatId, outbound)
       if (!(await markSent(this.deps.db, job, result.engineMessageId))) {
         this.deps.logger.error(
           { outboxId: job.id },
           'send went out after its claim was recovered; the newer attempt owns the row',
         )
+        return
       }
       await this.deps.risk.recordSent(
         job.sessionId,
