@@ -129,6 +129,11 @@ describe.skipIf(!hasInfra)('retention erases content and keeps it erased', () =>
     })
     const row = await message(old?.id as string)
     expect(row).toMatchObject({ mediaRef: null, body: null })
+    const [named] = await app.db
+      .select({ fileName: schema.messages.mediaFileName })
+      .from(schema.messages)
+      .where(eq(schema.messages.id, old?.id as string))
+    expect(named?.fileName).toBeNull()
     expect(row?.purgedAt).not.toBeNull()
   })
 
@@ -203,6 +208,80 @@ describe.skipIf(!hasInfra)('retention erases content and keeps it erased', () =>
     // Nothing left to send: replay and retry refuse.
     expect(await replayDeadDeliveries(app.db, org.orgId, [delivery?.id as string])).toBe(0)
     expect(await repo.retry(dead.id)).toBe(false)
+  })
+
+  /** Waiting in the queue is not a way past the deadline. */
+  it('a delivery still pending after the deadline is redacted and dropped', async () => {
+    await setRetention(1)
+    const [hook] = await app.db
+      .insert(schema.webhooks)
+      .values({
+        orgId: org.orgId,
+        url: 'https://example.com/p',
+        secret: 's'.repeat(32),
+        events: ['*'],
+      })
+      .returning({ id: schema.webhooks.id })
+    const [delivery] = await app.db
+      .insert(schema.webhookDeliveries)
+      .values({
+        orgId: org.orgId,
+        webhookId: hook?.id as string,
+        eventType: 'message.received',
+        payload: { body: 'ainda na fila' },
+        status: 'retrying',
+        createdAt: new Date(Date.now() - 2 * 86_400_000),
+      })
+      .returning({ id: schema.webhookDeliveries.id })
+
+    await purgeExpiredContent(app.db)
+
+    const [row] = await app.db
+      .select({
+        payload: schema.webhookDeliveries.payload,
+        status: schema.webhookDeliveries.status,
+      })
+      .from(schema.webhookDeliveries)
+      .where(eq(schema.webhookDeliveries.id, delivery?.id as string))
+    expect(row).toEqual({ payload: { redacted: true }, status: 'dead' })
+  })
+
+  it('deleting a session redacts the webhook deliveries that carried its messages', async () => {
+    const doomed = await createSession(app.db, org.orgId)
+    const [hook] = await app.db
+      .insert(schema.webhooks)
+      .values({
+        orgId: org.orgId,
+        url: 'https://example.com/d',
+        secret: 's'.repeat(32),
+        events: ['*'],
+      })
+      .returning({ id: schema.webhooks.id })
+    const [delivery] = await app.db
+      .insert(schema.webhookDeliveries)
+      .values({
+        orgId: org.orgId,
+        webhookId: hook?.id as string,
+        eventType: 'message.received',
+        payload: { sessionId: doomed, body: 'do cliente' },
+      })
+      .returning({ id: schema.webhookDeliveries.id })
+
+    const response = await app.inject({
+      method: 'DELETE',
+      url: `/v1/sessions/${doomed}`,
+      headers: { authorization: `Bearer ${org.token}` },
+    })
+    expect(response.statusCode).toBe(204)
+
+    const [row] = await app.db
+      .select({
+        payload: schema.webhookDeliveries.payload,
+        status: schema.webhookDeliveries.status,
+      })
+      .from(schema.webhookDeliveries)
+      .where(eq(schema.webhookDeliveries.id, delivery?.id as string))
+    expect(row).toEqual({ payload: { redacted: true }, status: 'dead' })
   })
 
   it('retention 0 redacts a finished row at once, and leaves a pending one alone', async () => {

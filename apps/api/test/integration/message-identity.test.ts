@@ -197,6 +197,30 @@ describe.skipIf(!hasInfra)('identity of a stored message', () => {
     expect(await recordStatus(app.db, { ...base, chatId: VICTIM })).toBe(true)
   })
 
+  /**
+   * The same message addressed by phone once and by LID the next time (a
+   * redelivery, the offline queue) is one message: one row, one announcement.
+   */
+  it.each([
+    ['PN then LID', 'PNLID1', false],
+    ['LID then PN', 'LIDPN1', true],
+  ])('%s is one row and one webhook', async (_label, id, lidFirst) => {
+    const lid = '987654321@lid'
+    const byPhone = { engineMessageId: id, chatId: VICTIM, fromJid: VICTIM }
+    const byLid = {
+      engineMessageId: id,
+      chatId: lid,
+      chatIdAlt: VICTIM,
+      fromJid: lid,
+      fromJidAlt: VICTIM,
+      offline: true,
+    }
+    for (const copy of lidFirst ? [byLid, byPhone] : [byPhone, byLid]) await deliver(copy)
+
+    expect(await rows(id)).toHaveLength(1)
+    expect((await announced()).filter((p) => p.messageId === id)).toHaveLength(1)
+  })
+
   it('two copies of one event at the same moment are announced once', async () => {
     await Promise.all([
       deliver({ engineMessageId: 'TWIN1' }),

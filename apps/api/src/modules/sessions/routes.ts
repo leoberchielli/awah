@@ -6,6 +6,7 @@ import { requireAuth } from '../../auth/plugin'
 import { assertSessionInScope, assertUnscoped, loadSession } from '../../auth/scope'
 import { saveCloudApiCredentials } from '../../engines/cloud-api/credentials'
 import { badRequest, conflict, notFound } from '../../lib/errors'
+import { redactSessionDeliveries } from '../../messaging/persistence'
 import { SessionRepository } from '../../repos/sessions'
 
 const engineField = z.enum(['baileys', 'cloud_api', 'wwebjs', 'whatsmeow', 'simulator'])
@@ -259,6 +260,8 @@ export async function sessionRoutes(app: FastifyInstance) {
       // Close the socket first; the database cascade takes credentials and events.
       await app.sessions.stopAnywhere(auth.orgId, request.params.id)
       await repo.remove(request.params.id)
+      // What the webhook queue still holds about this session goes with it.
+      await redactSessionDeliveries(app.db, auth.orgId, request.params.id)
 
       return reply.code(204).send(null)
     },

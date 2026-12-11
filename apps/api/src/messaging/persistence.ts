@@ -3,6 +3,7 @@ import {
   type Database,
   type DbExecutor,
   eq,
+  inArray,
   isNull,
   type MessageStatus,
   type MessageType,
@@ -89,12 +90,80 @@ export async function recordMessage(
   // The sender of a direct message is the chat itself; ours carry no sender.
   const fromJid = inbound ? (input.fromJid ?? input.chatId) : null
 
+  if (!inbound)
+    return write(
+      db,
+      input,
+      { chatId: input.chatId, fromJid: null },
+      decision,
+      mediaRef,
+      alreadyExpired,
+      born,
+    )
+
+  /*
+   * The same message can come back addressed the other way — phone number
+   * once, LID the next (a reconnect redelivery, the offline queue). Keyed on
+   * the raw addresses that is two rows and two announcements, a receipt
+   * processed twice. So a copy is matched to an existing row through the
+   * addressing WhatsApp's server attests (the `*Alt` fields), never through
+   * the LID map the client learns, and written under that row's key. The
+   * advisory lock keeps two copies arriving together from both missing it.
+   */
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${input.sessionId}:${input.engineMessageId}`}, 0))`,
+    )
+    const chats = [input.chatId, input.chatIdAlt].filter((v): v is string => Boolean(v))
+    const senders = [fromJid, input.fromJidAlt].filter((v): v is string => Boolean(v))
+    const [twin] = await tx
+      .select({ chatId: schema.messages.chatId, fromJid: schema.messages.fromJid })
+      .from(schema.messages)
+      .where(
+        and(
+          eq(schema.messages.orgId, input.orgId),
+          eq(schema.messages.sessionId, input.sessionId),
+          eq(schema.messages.engineMessageId, input.engineMessageId),
+          eq(schema.messages.direction, 'inbound'),
+          or(inArray(schema.messages.chatId, chats), inArray(schema.messages.chatIdAlt, chats)),
+          or(
+            inArray(schema.messages.fromJid, senders),
+            inArray(schema.messages.fromJidAlt, senders),
+          ),
+        ),
+      )
+      .limit(1)
+
+    const key = twin
+      ? { chatId: twin.chatId, fromJid: twin.fromJid }
+      : { chatId: input.chatId, fromJid }
+    const alternate = {
+      chatIdAlt: twin && twin.chatId !== input.chatId ? input.chatId : (input.chatIdAlt ?? null),
+      fromJidAlt: twin && twin.fromJid !== fromJid ? fromJid : (input.fromJidAlt ?? null),
+    }
+    return write(tx, { ...input, ...alternate }, key, decision, mediaRef, alreadyExpired, born)
+  })
+}
+
+async function write(
+  db: DbExecutor,
+  input: RecordMessageInput,
+  key: { chatId: string; fromJid: string | null },
+  decision: ReturnType<typeof applyRetention>,
+  mediaRef: string | null,
+  alreadyExpired: boolean,
+  born: Date,
+): Promise<RecordedMessage | null> {
+  const inbound = input.direction === 'inbound'
+  const media = input.media ?? null
+  const fromJid = key.fromJid
+
   const [row] = await db
     .insert(schema.messages)
     .values({
       orgId: input.orgId,
       sessionId: input.sessionId,
-      chatId: input.chatId,
+      chatId: key.chatId,
       engineMessageId: input.engineMessageId,
       direction: input.direction,
       type: input.type,
@@ -110,7 +179,8 @@ export async function recordMessage(
       mediaRef,
       mediaMimeType: media?.mimeType ?? null,
       mediaSize: media?.size ?? null,
-      mediaFileName: media?.fileName ?? null,
+      // A copy born past its deadline keeps no content, the file name included.
+      mediaFileName: alreadyExpired ? null : (media?.fileName ?? null),
       mediaSha256: media?.sha256 ?? null,
       contentExpiresAt: decision.contentExpiresAt,
       contentPurgedAt: alreadyExpired ? born : null,
@@ -248,6 +318,8 @@ export async function recordStatus(
             ),
       ),
     )
+    // A receipt is about what we sent: an inbound row reusing the id comes last.
+    .orderBy(sql`${schema.messages.direction} = 'outbound' DESC`)
     .limit(1)
 
   // ACK for a message we do not know: common right after connecting.
@@ -350,5 +422,56 @@ async function purgeDerivedCopies(db: Database, limit: number): Promise<number> 
     RETURNING d.id
   `)
 
-  return [...outbox].length + [...deliveries].length
+  /*
+   * A delivery still waiting when the deadline passes carries content past
+   * retention too. It is not sent late with what should already be gone: it
+   * goes to the dead queue, redacted, with the reason. Retention 0 is left
+   * out here — its deadline is "at once", and a delivery has to exist long
+   * enough to be made.
+   */
+  const expired = await db.execute(sql`
+    UPDATE webhook_deliveries d
+    SET payload = ${JSON.stringify(REDACTED)}::jsonb,
+        response_body = NULL,
+        status = 'dead',
+        last_error = 'Content expired under the organization retention before delivery.'
+    WHERE d.id IN (
+      SELECT w.id FROM webhook_deliveries w
+      JOIN orgs o ON o.id = w.org_id
+      WHERE w.status IN ('pending', 'retrying')
+        AND o.retention_days > 0
+        AND w.created_at <= now() - make_interval(days => o.retention_days)
+      LIMIT ${limit}
+    )
+    RETURNING d.id
+  `)
+
+  return [...outbox].length + [...deliveries].length + [...expired].length
+}
+
+/**
+ * A deleted session takes its messages with it (cascade), but the webhook
+ * deliveries that carried them have no session column: they are redacted by
+ * the session id in their payload, and what had not gone out yet is dropped
+ * to the dead queue.
+ */
+export async function redactSessionDeliveries(
+  db: DbExecutor,
+  orgId: string,
+  sessionId: string,
+): Promise<number> {
+  const result = await db.execute(sql`
+    UPDATE webhook_deliveries
+    SET payload = ${JSON.stringify(REDACTED)}::jsonb,
+        response_body = NULL,
+        status = CASE WHEN status IN ('pending', 'retrying')
+                      THEN 'dead'::webhook_delivery_status ELSE status END,
+        last_error = CASE WHEN status IN ('pending', 'retrying')
+                          THEN 'The session was deleted before delivery.' ELSE last_error END
+    WHERE org_id = ${orgId}::uuid
+      AND payload->>'sessionId' = ${sessionId}
+      AND NOT (payload ? 'redacted')
+    RETURNING id
+  `)
+  return [...result].length
 }
