@@ -574,3 +574,50 @@ describe('how safeFetch opens the connection', () => {
     }
   })
 })
+
+describe('cancelling a response body', () => {
+  /**
+   * Discarding a webhook answer or a redirect body cancels the stream while
+   * chunks are still arriving. That used to surface as an uncaught
+   * "Controller is already closed", which kills the process.
+   */
+  it('stops the transfer without an uncaught error', async () => {
+    const server = createServer((_request, response) => {
+      response.writeHead(200)
+      const chunk = Buffer.alloc(16 * 1024, 1)
+      let sent = 0
+      const timer = setInterval(() => {
+        response.write(chunk)
+        if (++sent >= 50) {
+          clearInterval(timer)
+          response.end()
+        }
+      }, 2)
+      response.on('close', () => clearInterval(timer))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => uncaught.push(error)
+    process.on('uncaughtException', onUncaught)
+    try {
+      for (let i = 0; i < 5; i++) {
+        const response = await safeFetch(
+          `http://stream.test:${port}/`,
+          {},
+          {
+            allowPrivate: true,
+            resolve: async () => ['127.0.0.1'],
+          },
+        )
+        await response.body?.cancel()
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(uncaught).toEqual([])
+    } finally {
+      process.off('uncaughtException', onUncaught)
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+})

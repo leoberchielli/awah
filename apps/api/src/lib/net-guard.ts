@@ -2,7 +2,7 @@ import { lookup } from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
-import { Readable, Transform } from 'node:stream'
+import { type Readable, Transform } from 'node:stream'
 import { badRequest } from './errors'
 
 /**
@@ -411,12 +411,7 @@ function pinnedRequest(
         })
         response.on('error', (error) => capped.destroy(error))
         response.pipe(capped)
-        resolve(
-          new Response(Readable.toWeb(capped) as unknown as ReadableStream, {
-            status,
-            headers: responseHeaders,
-          }),
-        )
+        resolve(new Response(toWebStream(capped, response), { status, headers: responseHeaders }))
       },
     )
 
@@ -431,6 +426,46 @@ function pinnedRequest(
     request.on('error', (error) => reject(connected ? error : new ConnectFailure(error)))
     if (init.body !== undefined) request.write(init.body)
     request.end()
+  })
+}
+
+/**
+ * A web stream over the response body that survives being cancelled.
+ *
+ * `Readable.toWeb` kept pushing chunks that were already in flight after the
+ * consumer cancelled (a redirect hop, a webhook answer that is discarded), and
+ * the enqueue on a closed controller was an uncaught exception — a crash of
+ * the whole process. Here cancelling destroys the source, and every push after
+ * that is dropped.
+ */
+function toWebStream(source: Readable, socketSide: Readable): ReadableStream<Uint8Array> {
+  let done = false
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      source.on('data', (chunk: Buffer) => {
+        if (done) return
+        controller.enqueue(new Uint8Array(chunk))
+        if ((controller.desiredSize ?? 1) <= 0) source.pause()
+      })
+      source.on('end', () => {
+        if (done) return
+        done = true
+        controller.close()
+      })
+      source.on('error', (error) => {
+        if (done) return
+        done = true
+        controller.error(error)
+      })
+    },
+    pull() {
+      source.resume()
+    },
+    cancel() {
+      done = true
+      source.destroy()
+      socketSide.destroy()
+    },
   })
 }
 
