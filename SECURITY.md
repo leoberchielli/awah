@@ -110,6 +110,12 @@ reporting a deliberate decision as a flaw.
 - **Distributed denial of service.** There is rate limiting per key and per IP,
   and a body size cap. That holds off ordinary abuse, not a coordinated attack —
   for that, put a proxy or CDN in front.
+- **Whether an email has an account here, to an admin.** Adding a member only
+  creates new accounts: an email that already has one — in this org, another
+  org or none — gets the same refusal, so no account is attached without its
+  owner and nothing about it is shown. What an admin can still tell is that the
+  email exists on the instance. Removing that would need invitations the person
+  accepts, which the project does not have yet.
 - **An allowlisted destination itself.** Naming `app:3000` in
   `PRIVATE_TARGET_ALLOWLIST` trusts whatever answers there: an admin who can
   set a webhook or the HTTP connector's URL can reach that one service, and the

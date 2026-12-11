@@ -108,6 +108,11 @@ o que é decisão consciente.
 - **Negação de serviço distribuída.** Há rate limit por chave e por IP, e teto de
   corpo. Isso segura abuso comum, não um ataque coordenado — para isso, ponha um
   proxy ou CDN na frente.
+- **Se um e-mail tem conta aqui, para um admin.** Adicionar membro só cria
+  conta nova: um e-mail que já tem conta — nesta org, em outra ou em nenhuma —
+  recebe a mesma recusa, então nenhuma conta é anexada sem o dono e nada sobre
+  ela aparece. O que um admin ainda percebe é que o e-mail existe na instância.
+  Tirar isso exigiria convite aceito pela pessoa, que o projeto ainda não tem.
 - **O próprio destino da lista.** Pôr `app:3000` em `PRIVATE_TARGET_ALLOWLIST`
   confia em quem responder ali: um admin que define a URL de um webhook ou do
   conector HTTP alcança esse serviço, e o botão de teste mostra a resposta dele.
