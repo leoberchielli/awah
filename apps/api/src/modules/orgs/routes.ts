@@ -96,9 +96,20 @@ export async function orgRoutes(app: FastifyInstance) {
   )
 
   /**
-   * Adds a member. If the email does not exist on this instance yet, it
-   * creates the user with the password given — this is wave 0's invite path.
-   * The flow with an invite email arrives together with the dashboard.
+   * Adds a member by creating their account here.
+   *
+   * Identity is instance-wide, and this used to treat "the email exists" as
+   * permission to bind that person into the caller's org: any admin could
+   * attach another organization's user without their consent (which then also
+   * locked that user out of the panel, which does not pick between orgs) and
+   * learn, from the response, which emails had accounts and under what name.
+   *
+   * Without an invitation the person accepts, the safe answer is not to
+   * attach existing accounts at all. Every email that already has an account
+   * — a member here, of another org, or of none — gets the same refusal, with
+   * nothing about the account in it; only a new email creates one. The
+   * residual is that an admin can tell "already has an account on this
+   * instance" from "does not"; SECURITY.md records it.
    */
   route.post(
     '/v1/org/members',
@@ -125,23 +136,21 @@ export async function orgRoutes(app: FastifyInstance) {
       }
 
       const orgs = new OrgRepository(app.db, auth.orgId)
-      let user = await identity.findUserByEmail(email)
-
-      if (!user) {
-        if (!name || !password) {
-          throw badRequest(
-            'This email has no account on this instance yet. Provide name and password to create one.',
-          )
-        }
-        const created = await identity.createUser({
-          email,
-          name,
-          passwordHash: await hashPassword(password),
-        })
-        user = { id: created.id, email, name, passwordHash: '' }
-      } else if (await identity.findMembership(auth.orgId, user.id)) {
-        throw conflict('This user is already a member of the organization.')
+      if (!name || !password) {
+        throw badRequest('Provide name and password to create the member account.')
       }
+      if (await identity.findUserByEmail(email)) {
+        throw conflict(
+          'This email cannot be added here. An account that already exists on this instance is not attached by email.',
+        )
+      }
+
+      const created = await identity.createUser({
+        email,
+        name,
+        passwordHash: await hashPassword(password),
+      })
+      const user = { id: created.id, email, name }
 
       await orgs.addMember(user.id, role)
 
@@ -172,21 +181,23 @@ export async function orgRoutes(app: FastifyInstance) {
       const { userId } = request.params
       const { role } = request.body
 
-      if (role === 'owner' && !can(auth.role, 'member:set_owner')) {
-        throw forbidden('Only an owner promotes another owner.')
-      }
-
       const orgs = new OrgRepository(app.db, auth.orgId)
       const current = await identity.findMembership(auth.orgId, userId)
       if (!current) throw notFound('This user is not a member of the organization.')
 
-      // Demoting the last owner would leave the org with nobody able to run it.
-      if (current === 'owner' && role !== 'owner' && (await orgs.ownerCount()) <= 1) {
-        throw conflict('The organization must keep at least one owner.')
+      /*
+       * The target's current role counts as much as the new one: an admin
+       * used to be able to demote an owner, since only the requested role was
+       * checked.
+       */
+      if ((role === 'owner' || current === 'owner') && !can(auth.role, 'member:set_owner')) {
+        throw forbidden('Only an owner promotes, demotes or removes an owner.')
       }
 
-      const changed = await orgs.setRole(userId, role)
-      if (!changed) throw notFound('This user is not a member of the organization.')
+      // Demoting the last owner would leave the org with nobody able to run it.
+      const result = await orgs.changeMembership(userId, role)
+      if (!result.previous) throw notFound('This user is not a member of the organization.')
+      if (result.refused) throw conflict('The organization must keep at least one owner.')
 
       return { userId, role }
     },
@@ -211,11 +222,13 @@ export async function orgRoutes(app: FastifyInstance) {
       const current = await identity.findMembership(auth.orgId, userId)
       if (!current) throw notFound('This user is not a member of the organization.')
 
-      if (current === 'owner' && (await orgs.ownerCount()) <= 1) {
-        throw conflict('The organization must keep at least one owner.')
+      if (current === 'owner' && !can(auth.role, 'member:set_owner')) {
+        throw forbidden('Only an owner promotes, demotes or removes an owner.')
       }
 
-      await orgs.removeMember(userId)
+      const result = await orgs.changeMembership(userId, null)
+      if (!result.previous) throw notFound('This user is not a member of the organization.')
+      if (result.refused) throw conflict('The organization must keep at least one owner.')
       return reply.code(204).send(null)
     },
   )
