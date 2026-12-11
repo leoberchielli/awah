@@ -80,6 +80,12 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
     trustProxy: env.TRUST_PROXY,
     bodyLimit: env.BODY_LIMIT_BYTES,
     /*
+     * The demo builds its whole history (thousands of messages) in `onReady`,
+     * which runs under this timeout; the default ten seconds is too close to
+     * what that takes on a modest machine.
+     */
+    pluginTimeout: env.DEMO_MODE ? 120_000 : 10_000,
+    /*
      * The gateway often sits behind a proxy; ids of our own would break the
      * trail. But the header is the client's to choose, so only a short, plain
      * token is taken — anything else would let a caller forge or flood the
