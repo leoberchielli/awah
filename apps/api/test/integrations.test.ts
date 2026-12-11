@@ -486,3 +486,15 @@ describe('redirects into the private network', () => {
     expect(requested).toEqual([])
   })
 })
+
+/** A 200 that is not JSON came out as a TypeError on `sessionId`, not as a Typebot failure. */
+describe('a Typebot answer without JSON', () => {
+  it.each(['', 'not json', '[]', 'null'])('is a TypebotError: %j', async (body) => {
+    const fetchImpl = vi.fn(async () => new Response(body, { status: 200 }))
+    const turn = new TypebotClient(TYPEBOT, {
+      fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
+    }).start('hi')
+    await expect(turn).rejects.toBeInstanceOf(TypebotError)
+  })
+})

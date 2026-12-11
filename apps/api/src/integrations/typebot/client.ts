@@ -117,6 +117,10 @@ export class TypebotClient {
          */
         throw new TypebotError(response.status, `Typebot responded ${response.status}.`)
       }
+      // A 200 with no JSON object is a broken answer, not an empty turn.
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new TypebotError(response.status, 'Typebot answered without a JSON object.')
+      }
 
       return parsed as T
     } finally {
