@@ -1,12 +1,18 @@
 # Security fixes arrive as pull requests instead of waiting for someone to
 # remember to look. Weekly is enough for a gateway: urgent advisories still
 # fail the `Security scans` job the same day they are published.
+#
+# `cooldown` holds a new release back for a few days before proposing it: most
+# hijacked packages are caught and pulled within that window, and a gateway
+# holding WhatsApp credentials should not be the first to install them.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       minor-and-patch:
@@ -16,8 +22,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7

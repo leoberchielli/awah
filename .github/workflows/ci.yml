@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token unless a job asks for more: nothing here writes to the repo.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -46,13 +50,13 @@ jobs:
       COOKIE_SECRET: awah-ci-cookie-secret-do-not-use-in-production
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # No `version` here: the action reads `packageManager` from package.json,
       # and declaring it in both places makes it abort with "multiple versions".
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm
@@ -110,13 +114,13 @@ jobs:
           --health-retries 12
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # No `version` here: the action reads `packageManager` from package.json,
       # and declaring it in both places makes it abort with "multiple versions".
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm
@@ -152,15 +156,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The secret scan reads the whole history: a key deleted in a later
           # commit is still published.
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm
@@ -176,26 +180,38 @@ jobs:
             git /repo --no-banner --redact --exit-code 1
 
       # Static analysis with the rule packs for this stack. `--error` makes any
-      # finding fail the job; a false positive is excluded with a justified
-      # `.semgrepignore` entry, never with an inline suppression.
+      # finding fail the job; a false positive is excluded here, by rule id and
+      # with the reason next to it, never with an inline suppression.
+      #
+      # - direct-response-write: the one hit is the chats media route sending a
+      #   Buffer with an explicit binary content-type and `attachment`
+      #   disposition; nothing reaches an HTML context.
+      # - pnpm-block-exotic-sub-dependencies, pnpm-minimum-release-age,
+      #   pnpm-trust-policy: settings of pnpm 10. This repository is on pnpm
+      #   9.15 (packageManager), where those keys do not exist; the release
+      #   cooldown lives in Dependabot instead.
       - name: Static analysis
         run: |
           docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:1.119.0 \
             semgrep scan --error --metrics=off \
               --config p/typescript --config p/nodejs --config p/secrets \
-              --config p/owasp-top-ten --config p/dockerfile
+              --config p/owasp-top-ten --config p/dockerfile \
+              --exclude-rule javascript.express.security.audit.xss.direct-response-write.direct-response-write \
+              --exclude-rule package_managers.pnpm.pnpm-block-exotic-sub-dependencies.pnpm-block-exotic-sub-dependencies \
+              --exclude-rule package_managers.pnpm.pnpm-missing-minimum-release-age.pnpm-minimum-release-age \
+              --exclude-rule package_managers.pnpm.pnpm-trust-policy.pnpm-trust-policy
 
   docker:
     name: Docker image
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false
