@@ -123,6 +123,7 @@ describe.skipIf(!hasInfra)('Cloud API webhook', () => {
             changes: [
               {
                 value: {
+                  metadata: { phone_number_id: '109876543210987' },
                   messages: [
                     {
                       id: messageId,
@@ -159,6 +160,79 @@ describe.skipIf(!hasInfra)('Cloud API webhook', () => {
 
       expect(recorded?.body).toBe('hello via the official one')
       expect(recorded?.direction).toBe('inbound')
+    })
+
+    const inbound = (messageId: string, phoneNumberId: string) => ({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                metadata: { phone_number_id: phoneNumberId },
+                messages: [
+                  {
+                    id: messageId,
+                    from: '5511988887777',
+                    timestamp: String(Math.floor(Date.now() / 1000)),
+                    type: 'text',
+                    text: { body: 'oi' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    })
+
+    const stored = (messageId: string) =>
+      app.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(
+          and(
+            eq(schema.messages.sessionId, sessionId),
+            eq(schema.messages.engineMessageId, messageId),
+          ),
+        )
+
+    const announcements = async (messageId: string) =>
+      (
+        await app.db
+          .select({ payload: schema.webhookDeliveries.payload })
+          .from(schema.webhookDeliveries)
+          .where(eq(schema.webhookDeliveries.orgId, org.orgId))
+      ).filter((d) => (d.payload as { messageId?: string }).messageId === messageId)
+
+    /** Meta redelivers and a signed event can be replayed: one announcement each. */
+    it('announces a redelivered message once', async () => {
+      await app.db.insert(schema.webhooks).values({
+        orgId: org.orgId,
+        url: 'https://example.com/hook',
+        secret: 's'.repeat(32),
+        events: ['message.received'],
+      })
+      const messageId = `wamid.${randomUUID()}`
+      const body = inbound(messageId, '109876543210987')
+      await send(body, sign(JSON.stringify(body)))
+      await wait(async () => ((await announcements(messageId)).length > 0 ? true : null))
+      await send(body, sign(JSON.stringify(body)))
+      await new Promise((resolve) => setTimeout(resolve, 300))
+
+      expect(await announcements(messageId)).toHaveLength(1)
+    })
+
+    /**
+     * The app secret signs for every number of the Meta App; an event for
+     * another number must not land in this session.
+     */
+    it("ignores an event for a phone number that is not this session's", async () => {
+      const messageId = `wamid.${randomUUID()}`
+      const body = inbound(messageId, '999999999999999')
+      const response = await send(body, sign(JSON.stringify(body)))
+      expect(response.statusCode).toBe(200)
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect(await stored(messageId)).toHaveLength(0)
     })
 
     /**
