@@ -80,6 +80,11 @@ const DEFAULT_LIMITS: IntegrationLimits = {
   reserveShare: 0.2,
 }
 
+interface Waiter {
+  start: () => void
+  refuse: (error: Error) => void
+}
+
 /** No room to wait for a turn: the call is dropped, and said so. */
 export class IntegrationsBusyError extends Error {
   constructor() {
@@ -107,7 +112,7 @@ export class IntegrationDispatcher {
   private active = 0
   private readonly activeByOrg = new Map<string, number>()
   /** Calls waiting for a turn, one queue per organization. */
-  private readonly waiting = new Map<string, Array<() => void>>()
+  private readonly waiting = new Map<string, Waiter[]>()
   private waitingTotal = 0
   /** When each organization last got a turn: the one that waited longest goes next. */
   private readonly servedAt = new Map<string, number>()
@@ -133,11 +138,12 @@ export class IntegrationDispatcher {
    */
   private async withTurn<T>(orgId: string, call: () => Promise<T>): Promise<T> {
     const queue = this.waiting.get(orgId) ?? []
-    if (this.waitingTotal >= this.limits.maxQueued || queue.length >= this.limits.maxQueuedPerOrg) {
+    if (queue.length >= this.limits.maxQueuedPerOrg) throw new IntegrationsBusyError()
+    if (this.waitingTotal >= this.limits.maxQueued && !this.makeRoomFor(orgId, queue.length)) {
       throw new IntegrationsBusyError()
     }
-    await new Promise<void>((start) => {
-      queue.push(start)
+    await new Promise<void>((start, refuse) => {
+      queue.push({ start, refuse })
       this.waiting.set(orgId, queue)
       this.waitingTotal += 1
       this.wake()
@@ -151,6 +157,30 @@ export class IntegrationDispatcher {
       else this.activeByOrg.delete(orgId)
       this.wake()
     }
+  }
+
+  /**
+   * With the wait queue full, an organization below its fair part of it still
+   * gets in: the newest waiting call of the organization holding the most is
+   * dropped instead. A full queue used to drop every newcomer's forward for as
+   * long as a few tenants kept it full.
+   */
+  private makeRoomFor(orgId: string, mine: number): boolean {
+    const orgs = new Set([...this.waiting.keys(), orgId]).size
+    const fairPart = Math.floor(this.limits.maxQueued / orgs)
+    if (mine >= fairPart) return false
+    let largest: string | undefined
+    for (const [other, list] of this.waiting) {
+      if (other === orgId) continue
+      if (!largest || list.length > (this.waiting.get(largest)?.length ?? 0)) largest = other
+    }
+    const list = largest ? this.waiting.get(largest) : undefined
+    if (!largest || !list || list.length <= mine + 1) return false
+    const dropped = list.pop() as Waiter
+    if (list.length === 0) this.waiting.delete(largest)
+    this.waitingTotal -= 1
+    dropped.refuse(new IntegrationsBusyError())
+    return true
   }
 
   private canStart(orgId: string): boolean {
@@ -167,8 +197,8 @@ export class IntegrationDispatcher {
         .filter((orgId) => this.canStart(orgId))
         .sort((a, b) => (this.servedAt.get(a) ?? -1) - (this.servedAt.get(b) ?? -1))[0]
       if (next === undefined) return
-      const queue = this.waiting.get(next) as Array<() => void>
-      const start = queue.shift() as () => void
+      const queue = this.waiting.get(next) as Waiter[]
+      const { start } = queue.shift() as Waiter
       if (queue.length === 0) this.waiting.delete(next)
       this.waitingTotal -= 1
       this.active += 1

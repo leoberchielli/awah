@@ -272,7 +272,7 @@ items in flight (`MEDIA_FETCH_TIMEOUT_MS`, `WEBHOOK_TIMEOUT_MS`).
 | `INTEGRATION_MAX_INFLIGHT` | 32 | Calls to the integrations (Chatwoot, Typebot, HTTP) at once on the node |
 | `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | The same, per organization |
 | `INTEGRATION_RESERVE_SHARE` | 0.2 | Share of the integration turns kept for organizations with nothing in flight |
-| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Calls waiting for a turn; past these the forward is dropped and logged (`integrations busy`) — the message itself is still stored and announced |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Calls waiting for a turn. With the queue full, an organization below its fair part still gets in and the newest call of the organization holding the most is dropped; a dropped forward is logged (`integrations busy`) — the message itself is still stored and announced |
 | `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each call to an integration; caps the HTTP connector's own `timeoutMs`. A retry waits for its backoff without a turn |
 
 ## What to monitor

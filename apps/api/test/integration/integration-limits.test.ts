@@ -268,4 +268,62 @@ describe.skipIf(!hasInfra)('integration calls under a burst of incoming messages
     // The other message went out during the first one's backoff, not after its last attempt.
     expect(second).toBeLessThan(firstCalls[2] as number)
   }, 60_000)
+
+  /**
+   * The wait queue's ceiling had no room kept for anyone: tenants that filled
+   * it made every other tenant's forward be dropped, not delayed.
+   */
+  it('a full wait queue still admits a tenant with nothing in it', async () => {
+    const hanging = createServer((request) => request.resume())
+    await new Promise<void>((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+    const hangingPort = (hanging.address() as AddressInfo).port
+    let servedAt = 0
+    const honest = createServer((request, response) => {
+      request.resume()
+      servedAt ||= Date.now()
+      response.end('{}')
+    })
+    await new Promise<void>((resolve) => honest.listen(0, '127.0.0.1', resolve))
+    const honestPort = (honest.address() as AddressInfo).port
+    const key = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
+
+    const attackers = []
+    for (let i = 0; i < 5; i++)
+      attackers.push(await withHttp(`http://hang.test:${hangingPort}/h`, key))
+    const victim = await withHttp(`http://ok.test:${honestPort}/v`, key)
+    const dispatcher = new IntegrationDispatcher({
+      db: app.db,
+      encryptionKey: key,
+      logger: quiet,
+      maxAttempts: 1,
+      targets: {
+        allowlist: parseAllowlist(`hang.test:${hangingPort},ok.test:${honestPort}`),
+        resolve: async () => ['127.0.0.1'],
+      },
+      // Turns to spare (the attackers fill 10 of 16): what is tested is the queue.
+      limits: {
+        maxInFlight: 16,
+        maxInFlightPerOrg: 2,
+        maxQueued: 40,
+        maxQueuedPerOrg: 10,
+        callTimeoutMs: 4000,
+      },
+    })
+
+    // Five tenants: 2 calls each in flight and 10 waiting would be 50; the queue holds 40.
+    const burst = attackers.flatMap((target) =>
+      Array.from({ length: 12 }, (_, i) => dispatcher.onReceive(inbound(target, i))),
+    )
+    await sleep(800)
+    const asked = Date.now()
+    const served = dispatcher.onReceive(inbound(victim, 1))
+    await sleep(1500)
+    hanging.closeAllConnections()
+    hanging.close()
+    await Promise.allSettled([...burst, served])
+    honest.close()
+
+    expect(servedAt).toBeGreaterThan(0)
+    expect(servedAt - asked).toBeLessThan(1000)
+  }, 120_000)
 })

@@ -271,7 +271,7 @@ andamento (`MEDIA_FETCH_TIMEOUT_MS`, `WEBHOOK_TIMEOUT_MS`).
 | `INTEGRATION_MAX_INFLIGHT` | 32 | Chamadas às integrações (Chatwoot, Typebot, HTTP) ao mesmo tempo no nó |
 | `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | O mesmo, por organização |
 | `INTEGRATION_RESERVE_SHARE` | 0.2 | Fração das vezes nas integrações reservada a organizações sem nada em andamento |
-| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Chamadas esperando a vez; além disso o encaminhamento é descartado e registrado no log (`integrations busy`) — a mensagem em si continua gravada e anunciada |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Chamadas esperando a vez. Com a fila cheia, uma organização abaixo da sua parte justa ainda entra e sai a chamada mais nova da organização que mais ocupa; encaminhamento descartado vai para o log (`integrations busy`) — a mensagem em si continua gravada e anunciada |
 | `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração; limita o `timeoutMs` do conector HTTP. Uma nova tentativa espera o backoff sem ocupar vez |
 
 ## O que monitorar
