@@ -114,7 +114,10 @@ describe.skipIf(!hasInfra)('public demo', () => {
     expect(business.responseRate).toBeGreaterThan(0)
     expect(business.firstResponseSeconds.p50).toBeGreaterThan(0)
     expect(business.topChats.length).toBeGreaterThan(0)
-  })
+    // Three 30-day aggregations over the ~8k seeded rows, on a shared CI runner
+    // where the metrics aggregator runs at the same time: past the 5 s default
+    // now and then without anything being wrong.
+  }, 30_000)
 
   /**
    * Three sessions is where an average that was being summed shows itself.
