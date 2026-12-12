@@ -35,7 +35,9 @@ TRUST_PROXY=10.0.0.0/8,172.16.0.0/12
 
 `TRUST_PROXY=true` works, but it trusts `X-Forwarded-For` coming from anywhere.
 If someone reaches the application port without going through the proxy, they
-pick their own IP on every request and never hit the rate limit.
+pick their own IP on every request and never hit the rate limit. A hop count
+(`TRUST_PROXY=2`) is refused at boot: it cannot tell the proxy from a direct
+client, and fastify no longer honours it.
 
 **Postgres and Redis off the internet.** `docker-compose.yml` publishes neither,
 and both require a password from `.env` (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`).

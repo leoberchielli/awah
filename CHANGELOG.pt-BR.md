@@ -283,6 +283,11 @@ réplicas antes das migrações 0009–0013 e janela de manutenção em tabelas
 - Download de `media.url` com prazo próprio de 15 s (`MEDIA_FETCH_TIMEOUT_MS`);
   `x-awah-bypass-risk` exige papel admin e vai para o log; entrega de webhook
   deixada em `delivering` por um nó que morreu volta para a fila.
+- Dependências de produção com alerta publicado atualizadas (`pnpm audit
+  --prod` limpo): fastify 5.12.9, @fastify/static 11, react-router 7.18.7,
+  drizzle-orm 0.45.4, sharp 0.35.6, e overrides de shell-quote, fast-uri, ws
+  e protobufjs. `TRUST_PROXY` não aceita mais contagem de saltos (o fastify
+  5.12 deixou de respeitá-la): informe o endereço ou CIDR do proxy.
 
 ### Corrigido
 

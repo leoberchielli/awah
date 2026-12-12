@@ -120,8 +120,12 @@ describe('proxy trust', () => {
     expect(loadEnv({ ...BASE, TRUST_PROXY: '' }).TRUST_PROXY).toBe(false)
   })
 
-  it('accepts a number of hops', () => {
-    expect(loadEnv({ ...BASE, TRUST_PROXY: '2' }).TRUST_PROXY).toBe(2)
+  /**
+   * Counting hops cannot tell the proxy from a direct client, which forges
+   * X-Forwarded-For with enough hops; fastify 5.12 stopped honouring it.
+   */
+  it('refuses a number of hops', () => {
+    expect(() => loadEnv({ ...BASE, TRUST_PROXY: '2' })).toThrow('hop count')
   })
 
   /** The safe form behind a proxy: trust only the addresses that are the proxy. */

@@ -70,19 +70,32 @@ const envSchema = z.object({
    * Trusting them with no proxy in front is a hole: the per-IP rate limit uses
    * `request.ip`, and with this on any client picks its own IP through the
    * header and escapes the limit by changing the value on every request.
-   * Accepts `false` (the default), `true`, a hop count, or a list of CIDRs —
+   * Accepts `false` (the default), `true`, or a list of addresses / CIDRs —
    * which is the only genuinely safe option behind a proxy.
+   *
+   * A hop count is refused. Trusting "the N closest hops" cannot tell the
+   * proxy from a client talking to the server directly, which then forges
+   * X-Forwarded-For with enough hops; fastify 5.12 stopped honouring it (it
+   * now trusts nothing), and a number that silently means "no proxy" is a
+   * misconfiguration better caught at boot.
    */
   TRUST_PROXY: z
     .union([z.boolean(), z.string()])
     .default(false)
-    .transform((value): boolean | number | string => {
+    .transform((value, ctx): boolean | string => {
       if (typeof value === 'boolean') return value
       const text = value.trim()
       if (['1', 'true', 'yes', 'on'].includes(text.toLowerCase())) return true
       if (['', '0', 'false', 'no', 'off'].includes(text.toLowerCase())) return false
-      const hops = Number(text)
-      return Number.isInteger(hops) && hops > 0 ? hops : text
+      if (/^\d+$/.test(text)) {
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            "a hop count is not accepted: give the proxy's address or CIDR (e.g. 10.0.0.0/8) — counting hops lets a direct client forge X-Forwarded-For",
+        })
+        return z.NEVER
+      }
+      return text
     }),
 
   /**

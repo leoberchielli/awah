@@ -283,6 +283,11 @@ migrations 0009–0013 and a maintenance window on large `messages` tables; see
   (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` needs the admin role and is
   logged; a webhook delivery left `delivering` by a node that died goes back
   to the queue.
+- Production dependencies with published advisories updated (`pnpm audit
+  --prod` clean): fastify 5.12.9, @fastify/static 11, react-router 7.18.7,
+  drizzle-orm 0.45.4, sharp 0.35.6, and overrides for shell-quote, fast-uri,
+  ws and protobufjs. `TRUST_PROXY` no longer accepts a hop count (fastify
+  5.12 stopped honouring it): give the proxy's address or CIDR.
 
 ### Fixed
 
