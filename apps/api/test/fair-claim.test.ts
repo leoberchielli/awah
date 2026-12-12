@@ -105,3 +105,42 @@ describe('fair claim', () => {
     expect(n.inFlight('solo')).toBe(10)
   })
 })
+
+describe('fair claim order', () => {
+  const base = {
+    capacity: 10,
+    localInFlight: 0,
+    reserve: 0,
+    perOrgMax: 10,
+    servedAt: new Map<string, Date>(),
+    limit: 1,
+  }
+  const item = (orgId: string, at: number, attempts = 0): FairCandidate => ({
+    id: `${orgId}-${at}-${attempts}`,
+    orgId,
+    at: new Date(at),
+    attempts,
+  })
+
+  /** Never having been served used to beat having less in flight. */
+  it('an organization with less in flight goes before first-timers with more', () => {
+    const picked = pickFair([item('fresh', 1), item('victim', 2)], {
+      ...base,
+      orgInFlight: new Map([
+        ['victim', 1],
+        ['fresh', 2],
+      ]),
+      servedAt: new Map([['victim', new Date(5)]]),
+    })
+    expect(picked.map((c) => c.orgId)).toEqual(['victim'])
+  })
+
+  /** The victim's own old retry was taken before its new message. */
+  it('a fresh item goes before the same organization’s retry', () => {
+    const picked = pickFair([item('victim', 1, 3), item('victim', 2)], {
+      ...base,
+      orgInFlight: new Map(),
+    })
+    expect(picked.map((c) => c.attempts)).toEqual([0])
+  })
+})

@@ -2,7 +2,7 @@ import { type Database, sql } from '@awah/db'
 import { exponentialBackoff } from '../lib/backoff'
 import { AppError } from '../lib/errors'
 import { pickFair, shareOf } from '../lib/fair-claim'
-import { markServed, servedAt } from '../lib/fair-turns'
+import { markServed, servedAt, withClaimLock } from '../lib/fair-turns'
 import { safeFetch, type TargetPolicy } from '../lib/net-guard'
 import type { ManagerLogger } from '../sessions/manager'
 import { openWebhookSecret } from './secret'
@@ -187,11 +187,7 @@ export class WebhookDispatcher {
     const reserve = reserveShare === 0 ? 0 : shareOf(capacity, reserveShare)
     const stale = this.staleAfterMs
 
-    const result = await this.deps.db.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtextextended('awah:webhooks:claim', 0))`,
-      )
-
+    const result = await withClaimLock(this.deps.db, 'awah:webhooks:claim', async (tx) => {
       // A claim nobody renewed came from a node that died: back to the queue.
       await tx.execute(sql`
         UPDATE webhook_deliveries
@@ -201,8 +197,8 @@ export class WebhookDispatcher {
       `)
 
       const due = await tx.execute(sql`
-        SELECT id, org_id, created_at FROM (
-          SELECT d.id, d.org_id, d.created_at,
+        SELECT id, org_id, created_at, attempts FROM (
+          SELECT d.id, d.org_id, d.created_at, d.attempts,
             row_number() OVER (PARTITION BY d.org_id ORDER BY d.created_at) AS turn
           FROM webhook_deliveries d
           JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
@@ -212,7 +208,12 @@ export class WebhookDispatcher {
       `)
       const candidates = [...due].map((row) => {
         const r = row as Record<string, unknown>
-        return { id: String(r.id), orgId: String(r.org_id), at: new Date(String(r.created_at)) }
+        return {
+          id: String(r.id),
+          orgId: String(r.org_id),
+          at: new Date(String(r.created_at)),
+          attempts: Number(r.attempts),
+        }
       })
       if (candidates.length === 0) return []
 

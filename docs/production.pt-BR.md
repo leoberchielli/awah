@@ -242,12 +242,15 @@ regras:
   que seja a ordem de chegada dos tenants.
 - **Reserva**: uma fração das vagas que só uma organização sem nada em
   andamento pode tomar, um item por vez.
-- **Vez**: a organização atendida há mais tempo vai primeiro; a vaga liberada
-  não volta para quem a liberou.
+- **Vez**: vai primeiro a organização com menos em andamento, depois a
+  atendida há mais tempo; a vaga liberada não volta para quem a liberou. Dentro
+  da organização, item novo vem antes de retentativa, e uma sessão cheia nunca
+  esconde as outras.
 
 Para envios e webhooks, "em andamento" é lido do banco (`sending` /
 `delivering` com claim válido) e o claim roda sob trava consultiva, então os
-tetos valem entre réplicas. Uma organização nova com um item é atendida no
+tetos valem entre réplicas; um claim que não consegue a trava em 2 s pula o
+ciclo em vez de esperar atrás de uma transação parada. Uma organização nova com um item é atendida no
 ciclo seguinte enquanto houver vaga reservada livre. O limite aritmético: com
 os padrões, cerca de 14 organizações coordenadas (4 enchendo sua parte das
 vagas gerais e 10 tomando uma vaga reservada cada) ocupam as 50 vagas de envio

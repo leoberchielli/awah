@@ -14,9 +14,12 @@
  *  - **A reserve** (`reserve` slots of the node) that only an organization with
  *    nothing in flight anywhere may take, one item at a time. Organizations
  *    already being served stop at `capacity - reserve`.
- *  - **Round robin by organization**: the one served longest ago (or never)
- *    goes first, then the next; within an organization, its oldest item.
- *    A freed slot no longer goes back to whoever just released it.
+ *  - **Turns by organization**: the one with the least in flight goes first,
+ *    then the one served longest ago, then by id. Never having been served
+ *    does not beat having less in flight — otherwise a crowd of first-timers
+ *    keeps an organization with one item in flight waiting behind all of
+ *    them. Within an organization, a fresh item before a retry, then the
+ *    oldest. A freed slot no longer goes back to whoever just released it.
  */
 export interface FairCandidate {
   id: string
@@ -25,6 +28,8 @@ export interface FairCandidate {
   groupId?: string
   /** Queue order within the organization. */
   at: Date
+  /** Attempts already made: a fresh item goes before a retry. */
+  attempts?: number
 }
 
 export interface FairState {
@@ -53,18 +58,26 @@ export function pickFair(candidates: FairCandidate[], state: FairState): FairCan
   let reserved = free - general
 
   const byOrg = new Map<string, FairCandidate[]>()
-  for (const candidate of [...candidates].sort((a, b) => a.at.getTime() - b.at.getTime())) {
+  const sorted = [...candidates].sort(
+    (a, b) =>
+      Math.min(a.attempts ?? 0, 1) - Math.min(b.attempts ?? 0, 1) ||
+      a.at.getTime() - b.at.getTime(),
+  )
+  for (const candidate of sorted) {
     const list = byOrg.get(candidate.orgId)
     if (list) list.push(candidate)
     else byOrg.set(candidate.orgId, [candidate])
   }
 
-  // Served longest ago first; never served before anyone; ties by the oldest item waiting.
+  // Least in flight first; then served longest ago (never counts as longest); then id.
   const order = [...byOrg.keys()].sort((a, b) => {
+    const fa = state.orgInFlight.get(a) ?? 0
+    const fb = state.orgInFlight.get(b) ?? 0
+    if (fa !== fb) return fa - fb
     const sa = state.servedAt.get(a)?.getTime() ?? Number.NEGATIVE_INFINITY
     const sb = state.servedAt.get(b)?.getTime() ?? Number.NEGATIVE_INFINITY
     if (sa !== sb) return sa - sb
-    return (byOrg.get(a)?.[0]?.at.getTime() ?? 0) - (byOrg.get(b)?.[0]?.at.getTime() ?? 0)
+    return a < b ? -1 : a > b ? 1 : 0
   })
 
   const orgTaken = new Map<string, number>()

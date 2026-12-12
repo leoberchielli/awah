@@ -1,7 +1,7 @@
 import type { MessageType } from '@awah/db'
 import { type Database, sql } from '@awah/db'
 import { pickFair } from '../lib/fair-claim'
-import { markServed, servedAt } from '../lib/fair-turns'
+import { markServed, servedAt, withClaimLock } from '../lib/fair-turns'
 
 /**
  * Outbox queue operations.
@@ -87,13 +87,16 @@ export async function claimOutbox(
     sql`, `,
   )
 
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('awah:outbox:claim', 0))`)
-
+  return withClaimLock(db, 'awah:outbox:claim', async (tx) => {
+    /*
+     * The session ceiling is applied before the cut per organization: cutting
+     * first let one full session's backlog fill the organization's candidates
+     * and hide its other sessions while slots sat free.
+     */
     const heads = await tx.execute(sql`
       WITH heads AS (
         SELECT DISTINCT ON (o.session_id, o.chat_id)
-          o.id, o.org_id, o.session_id, o.available_at, o.seq
+          o.id, o.org_id, o.session_id, o.available_at, o.seq, o.attempts
         FROM outbox_messages o
         WHERE o.status = 'queued'
           AND o.available_at <= now()
@@ -106,11 +109,27 @@ export async function claimOutbox(
           )
         ORDER BY o.session_id, o.chat_id, o.seq
       )
-      SELECT id, org_id, session_id, available_at FROM (
-        SELECT h.*, row_number() OVER (PARTITION BY h.org_id ORDER BY h.available_at, h.seq) AS turn
-        FROM heads h
+      ,
+      session_busy AS (
+        SELECT session_id, count(*)::int AS n FROM outbox_messages
+        WHERE status = 'sending'
+          AND updated_at > now() - (${rules.stuckAfterMs} || ' milliseconds')::interval
+        GROUP BY session_id
+      ),
+      within_session AS (
+        SELECT h.*
+        FROM (
+          SELECT h.*, row_number() OVER (PARTITION BY h.session_id ORDER BY h.available_at, h.seq) AS turn
+          FROM heads h
+        ) h
+        LEFT JOIN session_busy b ON b.session_id = h.session_id
+        WHERE h.turn + COALESCE(b.n, 0) <= ${rules.perSessionMax}
+      )
+      SELECT id, org_id, session_id, available_at, attempts FROM (
+        SELECT w.*, row_number() OVER (PARTITION BY w.org_id ORDER BY w.available_at, w.seq) AS org_turn
+        FROM within_session w
       ) ranked
-      WHERE turn <= ${rules.perOrgMax}
+      WHERE org_turn <= ${rules.perOrgMax}
     `)
     const candidates = [...heads].map((row) => {
       const r = row as Record<string, unknown>
@@ -119,6 +138,7 @@ export async function claimOutbox(
         orgId: String(r.org_id),
         groupId: String(r.session_id),
         at: new Date(String(r.available_at)),
+        attempts: Number(r.attempts),
       }
     })
     if (candidates.length === 0) return []

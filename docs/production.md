@@ -243,12 +243,15 @@ three rules:
   whatever the order in which tenants arrive.
 - **A reserve** — a share of the slots that only an organization with nothing
   in flight may take, one item at a time.
-- **Turns** — the organization served longest ago goes next; a freed slot does
-  not go back to whoever released it.
+- **Turns** — the organization with the least in flight goes next, then the
+  one served longest ago; a freed slot does not go back to whoever released
+  it. Within an organization a fresh item goes before a retry, and one full
+  session never hides the others.
 
 For sends and webhooks, "in flight" is read from the database (`sending` /
 `delivering` with a live claim) and the claim runs under an advisory lock, so
-the ceilings hold across replicas. A newcomer with one item is taken on the
+the ceilings hold across replicas; a claim that cannot get the lock within 2 s
+skips the cycle instead of waiting behind a stalled transaction. A newcomer with one item is taken on the
 next cycle while a reserved slot is free. The arithmetic limit: with the
 defaults, about 14 cooperating organizations (4 filling their share of the
 general slots, 10 taking one reserved slot each) can occupy a node's 50 send

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { buildApp } from '../../src/app'
 import { loadEnv } from '../../src/env'
 import { OutboxDispatcher } from '../../src/messaging/dispatcher'
+import { claimOutbox } from '../../src/messaging/queue'
 import { OutboxRepository } from '../../src/repos/outbox'
 import type { RiskEngine } from '../../src/risk/engine'
 import type { SessionManager } from '../../src/sessions/manager'
@@ -48,6 +49,7 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
     db: FastifyInstance['db'],
     sessions: () => string[],
     sentAt: Map<string, number>,
+    orgShare = 0.2,
   ) {
     const adapter = {
       isReady: () => true,
@@ -83,7 +85,7 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
       intervalMs: 50,
       batchSize: 25,
       maxConcurrent: 50,
-      orgShare: 0.2,
+      orgShare,
       reserveShare: 0.2,
       maxPerSession: 10,
       stuckAfterMs: 120_000,
@@ -100,11 +102,16 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
   }
 
   /** An organization with `items` hanging media sends, spread over enough sessions. */
-  async function attacker(db: FastifyInstance['db'], items: number, sessions: string[]) {
+  async function attacker(
+    db: FastifyInstance['db'],
+    items: number,
+    sessions: string[],
+    sessionCount = Math.ceil(items / 10),
+  ) {
     const org = await seedOrg(db)
     orgs.push(org)
     const own: string[] = []
-    for (let i = 0; i < Math.ceil(items / 10); i++) own.push(await createSession(db, org.orgId))
+    for (let i = 0; i < sessionCount; i++) own.push(await createSession(db, org.orgId))
     sessions.push(...own)
     const outbox = new OutboxRepository(db, org.orgId)
     for (let i = 0; i < items; i++) {
@@ -168,6 +175,57 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
     },
     60_000,
   )
+
+  /**
+   * One organization with several sessions (the single-tenant setting,
+   * OUTBOX_ORG_SHARE=1): a session full of hanging sends filled the
+   * organization's candidates before the session ceiling was applied, and
+   * another session waited with 40 slots free.
+   */
+  it("one full session does not hide the organization's other sessions", async () => {
+    const sentAt = new Map<string, number>()
+    const sessions: string[] = []
+    const dispatcher = dispatcherOn(app.db, () => sessions, sentAt, 1)
+    const org = await attacker(app.db, 100, sessions, 1)
+    dispatcher.start()
+    await sleep(600)
+    const other = await createSession(app.db, org.orgId)
+    sessions.push(other)
+    const chat = '5511977770000@s.whatsapp.net'
+    const queuedAt = Date.now()
+    await new OutboxRepository(app.db, org.orgId).enqueue({
+      sessionId: other,
+      chatId: chat,
+      clientMessageId: randomUUID(),
+      type: 'text',
+      payload: { content: { kind: 'text', text: 'oi' } },
+    })
+    while (!sentAt.has(chat) && Date.now() - queuedAt < 5000) await sleep(20)
+    await dispatcher.stop(12_000)
+    expect((sentAt.get(chat) ?? Number.POSITIVE_INFINITY) - queuedAt).toBeLessThan(1000)
+  }, 60_000)
+
+  /** A transaction stalled while holding the claim lock stopped every claim on every replica. */
+  it('a claim stuck behind the lock gives up this cycle instead of waiting', async () => {
+    let release: () => void = () => {}
+    const held = app.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('awah:outbox:claim', 0))`)
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+    })
+    await sleep(200)
+    const org = await seedOrg(second.db)
+    orgs.push(org)
+    const session = await createSession(second.db, org.orgId)
+    const started = Date.now()
+    const claimed = await claimOutbox(second.db, [session], 10)
+    const waited = Date.now() - started
+    release()
+    await held
+    expect(claimed).toEqual([])
+    expect(waited).toBeLessThan(3500)
+  }, 30_000)
 
   /**
    * Two replicas: what is in flight is read from the database, so one
