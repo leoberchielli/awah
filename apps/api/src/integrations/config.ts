@@ -77,7 +77,7 @@ export const httpConfigSchema = z.object({
    */
   secret: z.string().min(16).optional(),
   /** Fixed headers. This is where the other side's auth token goes. */
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   /**
    * Wait cap. It sits on the message path, so it is short on purpose: a
    * platform that takes 30 s to answer delays the whole queue for that

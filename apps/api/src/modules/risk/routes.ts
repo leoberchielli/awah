@@ -37,7 +37,7 @@ export async function riskRoutes(app: FastifyInstance) {
                   max: z.number(),
                   detail: z.string().describe('The fact in English prose.'),
                   values: z
-                    .record(z.number())
+                    .record(z.string(), z.number())
                     .describe(
                       'The numbers behind `detail`, for callers that render their own wording.',
                     ),

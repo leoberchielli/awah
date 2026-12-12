@@ -75,7 +75,7 @@ export async function sessionRoutes(app: FastifyInstance) {
               z.object({
                 engine: engineField,
                 available: z.boolean(),
-                capabilities: z.record(z.boolean()).nullable(),
+                capabilities: z.record(z.string(), z.boolean()).nullable(),
               }),
             ),
           }),
@@ -505,7 +505,7 @@ export async function sessionRoutes(app: FastifyInstance) {
                   .nullable()
                   .describe('Stable slug for `cause`, for callers that render their own wording.'),
                 detail: z
-                  .record(z.unknown())
+                  .record(z.string(), z.unknown())
                   .nullable()
                   .describe('The values behind `cause`, when it has any.'),
                 nodeId: z.string().nullable(),

@@ -288,7 +288,7 @@ export async function integrationRoutes(app: FastifyInstance) {
         body: z.object({
           url: z.string().url(),
           secret: z.string().min(16).optional(),
-          headers: z.record(z.string()).optional(),
+          headers: z.record(z.string(), z.string()).optional(),
           timeoutMs: z.coerce.number().int().min(500).max(30_000).optional(),
           replyPath: z.string().optional(),
         }),
@@ -301,7 +301,7 @@ export async function integrationRoutes(app: FastifyInstance) {
             raw: z.string(),
             diagnosis: z.string().nullable(),
             /** What was posted, for whoever builds the flow on the other side. */
-            sentPayload: z.record(z.unknown()),
+            sentPayload: z.record(z.string(), z.unknown()),
           }),
         },
       },
@@ -355,7 +355,7 @@ export async function integrationRoutes(app: FastifyInstance) {
         description:
           'Tests the connection before saving. PUT because the set counts as a whole: a new token with the old inbox id is broken configuration, not partial.',
         params: z.object({ id: z.string().uuid(), kind: z.enum(['chatwoot', 'typebot', 'http']) }),
-        body: z.record(z.unknown()),
+        body: z.record(z.string(), z.unknown()),
         response: {
           200: z.object({
             integration: integrationSchema,
