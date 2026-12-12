@@ -1,0 +1,25 @@
+# gitleaks reads this file from the repository root. It keeps every default rule
+# and only exempts values that are public on purpose. Each exemption names one
+# exact value, never a path or a pattern, so a real secret in the same files is
+# still caught.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Values that are published on purpose and protect nothing real"
+regexTarget = "secret"
+regexes = [
+  # ENCRYPTION_KEY of the public demo ("awah-demo-key-public-not-secret!"),
+  # published in docker-compose.demo.yml; the boot refuses it in production.
+  '''^YXdhaC1kZW1vLWtleS1wdWJsaWMtbm90LXNlY3JldCE=$''',
+  # ENCRYPTION_KEY used by CI and tests ("awah-ci-key-not-for-production!!").
+  '''^YXdhaC1jaS1rZXktbm90LWZvci1wcm9kdWN0aW9uISE=$''',
+  # ENCRYPTION_KEY of the local dev compose ("awah-dev-key-not-for-production!");
+  # the boot refuses it in production.
+  '''^YXdhaC1kZXYta2V5LW5vdC1mb3ItcHJvZHVjdGlvbiE=$''',
+  # API key of the public demo, documented in docs/demo.md so the demo answers curl.
+  '''^awah_de3ade3ade3ade3a_public-demo-key-not-a-secret$''',
+  # Dummy passwords in tests and in scripts/verify.mjs.
+  '''^senha-bem-longa-123$''',
+  '''^senha-que-nao-deveria-valer-1234$''',
+]
