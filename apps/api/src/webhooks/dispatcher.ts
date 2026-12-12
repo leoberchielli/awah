@@ -199,7 +199,8 @@ export class WebhookDispatcher {
       const due = await tx.execute(sql`
         SELECT id, org_id, created_at, attempts FROM (
           SELECT d.id, d.org_id, d.created_at, d.attempts,
-            row_number() OVER (PARTITION BY d.org_id ORDER BY d.created_at) AS turn
+            -- Fresh deliveries before retries, or a hook that keeps failing fills the window.
+            row_number() OVER (PARTITION BY d.org_id ORDER BY (d.attempts > 0), d.created_at) AS turn
           FROM webhook_deliveries d
           JOIN webhooks w ON w.id = d.webhook_id AND w.active = true
           WHERE d.status IN ('pending', 'retrying') AND d.available_at <= now()

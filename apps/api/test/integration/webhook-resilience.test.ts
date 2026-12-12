@@ -121,6 +121,49 @@ describe.skipIf(!hasInfra)('webhook delivery against hostile receivers', () => {
     expect((await statuses(stuck))[0]).not.toBe('delivering')
   }, 20_000)
 
+  /**
+   * Retries came before fresh deliveries within an organization: a hook that
+   * kept failing filled the organization's share and its healthy hook waited
+   * 48 s behind 60 retries.
+   */
+  it("a failing hook's retries do not go before the same tenant's fresh delivery", async () => {
+    const hanging: Server = createTcpServer((socket) => {
+      socket.on('error', () => {})
+    })
+    await new Promise<void>((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+    const hangingPort = (hanging.address() as AddressInfo).port
+    const honest = createHttpServer((_request, response) => response.end('ok'))
+    await new Promise<void>((resolve) => honest.listen(0, '127.0.0.1', resolve))
+    const honestPort = (honest.address() as AddressInfo).port
+    const tenant = await seedOrg(app.db)
+    try {
+      const retries = await queue(`http://slow.test:${hangingPort}/h`, 60, tenant.orgId)
+      await app.db
+        .update(schema.webhookDeliveries)
+        .set({ status: 'retrying', attempts: 1 })
+        .where(inArray(schema.webhookDeliveries.id, retries))
+      const fresh = await queue(`http://fast.test:${honestPort}/ok`, 1, tenant.orgId)
+      const d = dispatcher(`slow.test:${hangingPort},fast.test:${honestPort}`, 4000)
+      const started = Date.now()
+      d.start()
+      let waited = Number.POSITIVE_INFINITY
+      for (let i = 0; i < 150; i++) {
+        if ((await statuses(fresh)).every((s) => s === 'delivered')) {
+          waited = Date.now() - started
+          break
+        }
+        await sleep(20)
+      }
+      hanging.close()
+      await d.stop()
+      honest.closeAllConnections()
+      honest.close()
+      expect(waited).toBeLessThan(1000)
+    } finally {
+      await tenant.cleanup()
+    }
+  }, 30_000)
+
   /** An unread 2xx body held its socket open: thirty deliveries, thirty sockets left behind. */
   it('gives every socket back once the deliveries are done', async () => {
     // Answers 200 and never finishes the body: only the client dropping it frees the socket.
