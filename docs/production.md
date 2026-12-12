@@ -242,11 +242,15 @@ three rules:
 - **A fixed ceiling per organization** — a share of the node's slots, the same
   whatever the order in which tenants arrive.
 - **A reserve** — a share of the slots that only an organization with nothing
-  in flight may take, one item at a time.
+  in flight may take, one item at a time. A session with nothing in flight,
+  in an organization already being served, may take a reserved slot too while
+  more than half of the reserve is free — a new company (session) of a
+  single-tenant installation goes out on the next cycle.
 - **Turns** — the organization with the least in flight goes next, then the
   one served longest ago; a freed slot does not go back to whoever released
-  it. Within an organization a fresh item goes before a retry, and one full
-  session never hides the others.
+  it. Within an organization a fresh item goes before a retry, the session
+  with the least in flight goes first, and one full session never hides the
+  others.
 
 For sends and webhooks, "in flight" is read from the database (`sending` /
 `delivering` with a live claim) and the claim runs under an advisory lock, so

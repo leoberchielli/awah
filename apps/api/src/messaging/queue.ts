@@ -119,14 +119,14 @@ export async function claimOutbox(
       within_session AS (
         SELECT h.*
         FROM (
-          SELECT h.*, row_number() OVER (PARTITION BY h.session_id ORDER BY h.available_at, h.seq) AS turn
+          SELECT h.*, row_number() OVER (PARTITION BY h.session_id ORDER BY (h.attempts > 0), h.available_at, h.seq) AS turn
           FROM heads h
         ) h
         LEFT JOIN session_busy b ON b.session_id = h.session_id
         WHERE h.turn + COALESCE(b.n, 0) <= ${rules.perSessionMax}
       )
       SELECT id, org_id, session_id, available_at, attempts FROM (
-        SELECT w.*, row_number() OVER (PARTITION BY w.org_id ORDER BY w.available_at, w.seq) AS org_turn
+        SELECT w.*, row_number() OVER (PARTITION BY w.org_id ORDER BY (w.attempts > 0), w.available_at, w.seq) AS org_turn
         FROM within_session w
       ) ranked
       WHERE org_turn <= ${rules.perOrgMax}

@@ -205,6 +205,33 @@ describe.skipIf(!hasInfra)('send slots shared across tenants', () => {
     expect((sentAt.get(chat) ?? Number.POSITIVE_INFINITY) - queuedAt).toBeLessThan(1000)
   }, 60_000)
 
+  /**
+   * One organization, companies as sessions (the ICSIS layout): five sessions
+   * holding every slot the organization could use kept a sixth waiting 42 s.
+   */
+  it('a new session of a busy organization goes out on the next cycle', async () => {
+    const sentAt = new Map<string, number>()
+    const sessions: string[] = []
+    const dispatcher = dispatcherOn(app.db, () => sessions, sentAt, 1)
+    const org = await attacker(app.db, 100, sessions, 5)
+    dispatcher.start()
+    await sleep(800)
+    const sixth = await createSession(app.db, org.orgId)
+    sessions.push(sixth)
+    const chat = '5511966660000@s.whatsapp.net'
+    const queuedAt = Date.now()
+    await new OutboxRepository(app.db, org.orgId).enqueue({
+      sessionId: sixth,
+      chatId: chat,
+      clientMessageId: randomUUID(),
+      type: 'text',
+      payload: { content: { kind: 'text', text: 'oi' } },
+    })
+    while (!sentAt.has(chat) && Date.now() - queuedAt < 5000) await sleep(20)
+    await dispatcher.stop(12_000)
+    expect((sentAt.get(chat) ?? Number.POSITIVE_INFINITY) - queuedAt).toBeLessThan(1000)
+  }, 60_000)
+
   /** A transaction stalled while holding the claim lock stopped every claim on every replica. */
   it('a claim stuck behind the lock gives up this cycle instead of waiting', async () => {
     let release: () => void = () => {}

@@ -144,3 +144,27 @@ describe('fair claim order', () => {
     expect(picked.map((c) => c.attempts)).toEqual([0])
   })
 })
+
+describe('a new session of a busy organization', () => {
+  it('may use the reserve, but never its last half', () => {
+    const items: FairCandidate[] = Array.from({ length: 8 }, (_, i) => ({
+      id: `s${i}`,
+      orgId: 'icsis',
+      groupId: `session-${i}`,
+      at: new Date(i),
+    }))
+    const picked = pickFair(items, {
+      capacity: 50,
+      localInFlight: 40,
+      reserve: 10,
+      perOrgMax: 50,
+      perGroupMax: 10,
+      orgInFlight: new Map([['icsis', 40]]),
+      groupInFlight: new Map(),
+      servedAt: new Map(),
+      limit: 25,
+    })
+    // Ten reserved slots: five for new sessions, five kept for new organizations.
+    expect(picked).toHaveLength(5)
+  })
+})

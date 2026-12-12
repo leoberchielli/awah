@@ -241,11 +241,14 @@ regras:
 - **Teto fixo por organização**: uma fração das vagas do nó, igual qualquer
   que seja a ordem de chegada dos tenants.
 - **Reserva**: uma fração das vagas que só uma organização sem nada em
-  andamento pode tomar, um item por vez.
+  andamento pode tomar, um item por vez. Uma sessão sem nada em andamento,
+  numa organização já atendida, também pode tomar uma vaga reservada enquanto
+  mais da metade da reserva estiver livre: uma empresa (sessão) nova numa
+  instalação de um tenant só sai no ciclo seguinte.
 - **Vez**: vai primeiro a organização com menos em andamento, depois a
   atendida há mais tempo; a vaga liberada não volta para quem a liberou. Dentro
-  da organização, item novo vem antes de retentativa, e uma sessão cheia nunca
-  esconde as outras.
+  da organização, item novo vem antes de retentativa, a sessão com menos em
+  andamento vai primeiro, e uma sessão cheia nunca esconde as outras.
 
 Para envios e webhooks, "em andamento" é lido do banco (`sending` /
 `delivering` com claim válido) e o claim roda sob trava consultiva, então os

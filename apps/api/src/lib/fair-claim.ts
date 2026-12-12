@@ -11,9 +11,11 @@
  *  - **A fixed ceiling per organization** (`perOrgMax`), the same whatever the
  *    order of arrival. An earlier share no longer survives because the claim
  *    only looked at newcomers.
- *  - **A reserve** (`reserve` slots of the node) that only an organization with
+ *  - **A reserve** (`reserve` slots of the node) that an organization with
  *    nothing in flight anywhere may take, one item at a time. Organizations
- *    already being served stop at `capacity - reserve`.
+ *    already being served stop at `capacity - reserve`, except that a session
+ *    with nothing in flight may take a reserved slot while more than half of
+ *    the reserve is still free.
  *  - **Turns by organization**: the one with the least in flight goes first,
  *    then the one served longest ago, then by id. Never having been served
  *    does not beat having less in flight — otherwise a crowd of first-timers
@@ -92,18 +94,32 @@ export function pickFair(candidates: FairCandidate[], state: FairState): FairCan
       const already = (state.orgInFlight.get(orgId) ?? 0) + (orgTaken.get(orgId) ?? 0)
       if (already >= state.perOrgMax) continue
 
-      const index = queue.findIndex((c) => {
-        if (!c.groupId || state.perGroupMax === undefined) return true
-        const inGroup =
-          (state.groupInFlight?.get(c.groupId) ?? 0) + (groupTaken.get(c.groupId) ?? 0)
-        return inGroup < state.perGroupMax
-      })
+      /*
+       * Within the organization, the group (session) with the least in flight
+       * first, then queue order: five sessions holding their slots used to
+       * keep a sixth waiting until one of them let go.
+       */
+      const load = (c: FairCandidate) =>
+        c.groupId
+          ? (state.groupInFlight?.get(c.groupId) ?? 0) + (groupTaken.get(c.groupId) ?? 0)
+          : 0
+      let index = -1
+      for (let i = 0; i < queue.length; i++) {
+        const c = queue[i] as FairCandidate
+        if (c.groupId && state.perGroupMax !== undefined && load(c) >= state.perGroupMax) continue
+        if (index < 0 || load(c) < load(queue[index] as FairCandidate)) index = i
+      }
       if (index < 0) continue
+      const chosen = queue[index] as FairCandidate
 
       if (general > 0) {
         general -= 1
       } else if (already === 0) {
-        // The reserve: only for an organization with nothing in flight anywhere.
+        // The reserve: for an organization with nothing in flight anywhere.
+        reserved -= 1
+      } else if (chosen.groupId && load(chosen) === 0 && reserved > Math.ceil(state.reserve / 2)) {
+        // A session with nothing in flight may use the reserve too, but never
+        // its last half: that stays for organizations with nothing in flight.
         reserved -= 1
       } else {
         continue
