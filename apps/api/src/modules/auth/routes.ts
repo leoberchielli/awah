@@ -95,7 +95,14 @@ export async function authRoutes(app: FastifyInstance) {
   route.post(
     '/v1/auth/register',
     {
-      config: { rateLimit: { max: 5, timeWindow: '15 minutes' } },
+      // By IP, whatever the Authorization header claims: a caller must not pick its own bucket.
+      config: {
+        rateLimit: {
+          max: 5,
+          timeWindow: '15 minutes',
+          keyGenerator: (request) => `register:${request.ip}`,
+        },
+      },
       schema: {
         tags: ['authentication'],
         summary: 'Create the first organization',
@@ -173,7 +180,14 @@ export async function authRoutes(app: FastifyInstance) {
   route.post(
     '/v1/auth/login',
     {
-      config: { rateLimit: { max: 10, timeWindow: '5 minutes' } },
+      // By IP, whatever the Authorization header claims: a caller must not pick its own bucket.
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: '5 minutes',
+          keyGenerator: (request) => `login:${request.ip}`,
+        },
+      },
       schema: {
         tags: ['authentication'],
         summary: 'Sign in',

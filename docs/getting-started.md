@@ -17,6 +17,16 @@ curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose
 ```
 
 ```bash
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
+```
+
+```bash
 docker compose up -d
 ```
 

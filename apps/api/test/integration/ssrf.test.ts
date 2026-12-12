@@ -1,7 +1,9 @@
+import { eq, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { buildApp } from '../../src/app'
 import { loadEnv } from '../../src/env'
+import { openWebhookSecret } from '../../src/webhooks/secret'
 import { type SeededOrg, seedOrg } from './helpers'
 
 const hasInfra = Boolean(process.env.DATABASE_URL && process.env.REDIS_URL)
@@ -64,6 +66,17 @@ describe.skipIf(!hasInfra)('URLs pointing into the private network', () => {
     })
 
     expect(response.statusCode).toBe(201)
+
+    // The signing secret is sealed at rest: a database read alone cannot sign deliveries.
+    const { secret, webhook } = response.json()
+    const [row] = await app.db
+      .select({ secret: schema.webhooks.secret })
+      .from(schema.webhooks)
+      .where(eq(schema.webhooks.id, webhook.id))
+    expect(row?.secret).not.toContain(secret)
+    expect(
+      openWebhookSecret(row?.secret as string, Buffer.from(app.env.ENCRYPTION_KEY, 'base64')),
+    ).toBe(secret)
   })
 
   /** Editing a subscription is the other way in, and it used to be unguarded. */
@@ -95,7 +108,7 @@ describe.skipIf(!hasInfra)('URLs pointing into the private network', () => {
     })
 
     expect(response.statusCode).toBe(400)
-    expect(response.json().error.message).toContain('ALLOW_PRIVATE_INTEGRATION_TARGETS')
+    expect(response.json().error.message).toContain('PRIVATE_TARGET_ALLOWLIST')
   })
 
   it('refuses Chatwoot discovery pointed at an internal address', async () => {

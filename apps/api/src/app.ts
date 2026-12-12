@@ -13,12 +13,13 @@ import {
 } from 'fastify-type-provider-zod'
 import Redis from 'ioredis'
 import { bearerFrom, parseApiKey } from './auth/api-key'
-import { authPlugin } from './auth/plugin'
+import { authPlugin, resolveAuth } from './auth/plugin'
 import { dashboardPlugin, isServerRoute } from './dashboard/plugin'
 import { demoPlugin } from './demo/plugin'
 import type { Env } from './env'
 import { AppError } from './lib/errors'
 import { authRoutes } from './modules/auth/routes'
+import { chatRoutes } from './modules/chats/routes'
 import { healthRoutes } from './modules/health/routes'
 import { integrationRoutes } from './modules/integrations/routes'
 import { apiKeyRoutes } from './modules/keys/routes'
@@ -54,6 +55,13 @@ function statusCodeOf(error: unknown): number | undefined {
   return undefined
 }
 
+/** The caller's x-request-id when it is a short plain token, a fresh UUID otherwise. */
+export function requestIdFrom(given: string | string[] | undefined): string {
+  return typeof given === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(given)
+    ? given
+    : crypto.randomUUID()
+}
+
 export async function buildApp(env: Env): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
@@ -71,8 +79,19 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
      */
     trustProxy: env.TRUST_PROXY,
     bodyLimit: env.BODY_LIMIT_BYTES,
-    // The gateway often sits behind a proxy; ids of our own would break the trail.
-    genReqId: (req) => (req.headers['x-request-id'] as string | undefined) ?? crypto.randomUUID(),
+    /*
+     * The demo builds its whole history (thousands of messages) in `onReady`,
+     * which runs under this timeout; the default ten seconds is too close to
+     * what that takes on a modest machine.
+     */
+    pluginTimeout: env.DEMO_MODE ? 120_000 : 10_000,
+    /*
+     * The gateway often sits behind a proxy; ids of our own would break the
+     * trail. But the header is the client's to choose, so only a short, plain
+     * token is taken — anything else would let a caller forge or flood the
+     * correlation ids in the logs.
+     */
+    genReqId: (req) => requestIdFrom(req.headers['x-request-id']),
   })
 
   app.setValidatorCompiler(validatorCompiler)
@@ -173,12 +192,24 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
      * attempts on `POST /v1/auth/login`, a route whose whole protection is a
      * limit of ten per five minutes, and not one of them was refused.
      *
-     * Only the public prefix goes into the key. It identifies the credential
-     * without the secret ever reaching the limiter's storage.
+     * And "a key" has to mean a key that authenticates. Well-formed was not
+     * enough either: the prefix is public, so anyone could send
+     * `awah_<someone's prefix>_garbage` and spend — and exhaust — that key's
+     * allowance, and a made-up prefix per request still bought a fresh bucket.
+     * The key is verified here (the result is kept on the request, so the
+     * permission check does not look it up twice); anything that does not
+     * authenticate is counted by IP. Only the key id goes into the limiter's
+     * storage, never the secret.
      */
-    keyGenerator: (request) => {
-      const parsed = parseApiKey(bearerFrom(request.headers.authorization) ?? '')
-      return parsed ? `k:${parsed.prefix}` : `i:${request.ip}`
+    keyGenerator: async (request) => {
+      if (parseApiKey(bearerFrom(request.headers.authorization) ?? '')) {
+        const auth = await resolveAuth(app, request).catch(() => null)
+        if (auth?.kind === 'api_key' && auth.apiKeyId) {
+          request.auth = auth
+          return `k:${auth.apiKeyId}`
+        }
+      }
+      return `i:${request.ip}`
     },
   })
 
@@ -311,6 +342,7 @@ export async function buildApp(env: Env): Promise<FastifyInstance> {
   await app.register(apiKeyRoutes)
   await app.register(sessionRoutes)
   await app.register(messageRoutes)
+  await app.register(chatRoutes)
   await app.register(webhookRoutes)
   await app.register(riskRoutes)
   await app.register(metricsRoutes)

@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto'
-import type { IntegrationKind } from '@awah/db'
+import { type IntegrationKind, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { requireAuth } from '../../auth/plugin'
+import { scopeCondition } from '../../auth/scope'
 import { ChatwootClient, ChatwootError } from '../../integrations/chatwoot/client'
 import {
   type AnyIntegrationConfig,
   type ChatwootConfig,
+  chatwootConfigSchema,
   deleteIntegration,
   findIntegrationById,
   type HttpConfig,
@@ -22,7 +24,7 @@ import { findLinkByExternal } from '../../integrations/links'
 import { deriveFromLink, TypebotClient } from '../../integrations/typebot/client'
 import { randomToken, safeEqual } from '../../lib/crypto'
 import { badRequest, forbidden, notFound } from '../../lib/errors'
-import { assertPublicTarget } from '../../lib/net-guard'
+import { assertPublicTarget, type TargetPolicy, targetPolicy } from '../../lib/net-guard'
 import { OutboxRepository } from '../../repos/outbox'
 import { SessionRepository } from '../../repos/sessions'
 
@@ -41,6 +43,8 @@ export async function integrationRoutes(app: FastifyInstance) {
   const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
 
   const base = () => app.env.PUBLIC_URL ?? `http://localhost:${app.env.PORT}`
+  /** Every client built here checks its destination on each request and redirect. */
+  const outbound = targetPolicy(app.env)
 
   /**
    * Validate before writing.
@@ -58,7 +62,7 @@ export async function integrationRoutes(app: FastifyInstance) {
      * the wrong moment to find out the URL was wrong.
      */
     if (kind === 'http') {
-      const result = await new HttpConnector(config as HttpConfig).send(TEST_EVENT)
+      const result = await new HttpConnector(config as HttpConfig, outbound).send(TEST_EVENT)
 
       if (result.diagnosis) {
         return {
@@ -75,7 +79,7 @@ export async function integrationRoutes(app: FastifyInstance) {
     }
 
     if (kind === 'chatwoot') {
-      const client = new ChatwootClient(config as ChatwootConfig)
+      const client = new ChatwootClient(config as ChatwootConfig, outbound)
       const inbox = await client.verify()
 
       if (inbox.channelType !== 'Channel::Api') {
@@ -88,7 +92,7 @@ export async function integrationRoutes(app: FastifyInstance) {
       return { detail: `Inbox "${inbox.inboxName}" ready.` }
     }
 
-    await new TypebotClient(config as TypebotConfig).verify()
+    await new TypebotClient(config as TypebotConfig, outbound).verify()
     return { detail: 'Flow reached and responding.' }
   }
 
@@ -111,7 +115,18 @@ export async function integrationRoutes(app: FastifyInstance) {
       return raw.inboxId
     }
 
-    const client = new ChatwootClient(partial as ChatwootConfig)
+    /*
+     * Normalised and checked before the first request, not after: creating an
+     * inbox is a POST with the token to whatever address arrived, and the
+     * guard on the parsed config used to run only once this had already gone.
+     */
+    const parsedBase = chatwootConfigSchema.shape.baseUrl.safeParse(partial.baseUrl)
+    if (!parsedBase.success) throw badRequest('Invalid Chatwoot address.')
+    partial.baseUrl = parsedBase.data
+    raw.baseUrl = parsedBase.data
+    await assertPublicTarget(partial.baseUrl, { ...outbound, field: 'Chatwoot address' })
+
+    const client = new ChatwootClient(partial as ChatwootConfig, outbound)
 
     try {
       if (typeof raw.createInbox === 'string' && raw.createInbox.trim()) {
@@ -154,7 +169,13 @@ export async function integrationRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      return { integrations: await listIntegrations(app.db, auth.orgId) }
+      return {
+        integrations: await listIntegrations(
+          app.db,
+          auth.orgId,
+          scopeCondition(auth, schema.integrations.sessionId),
+        ),
+      }
     },
   )
 
@@ -209,16 +230,16 @@ export async function integrationRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const { baseUrl, apiAccessToken, accountId } = request.body
-      await assertPublicTarget(baseUrl, {
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-        field: 'Chatwoot address',
-      })
+      await assertPublicTarget(baseUrl, { ...outbound, field: 'Chatwoot address' })
 
-      const client = new ChatwootClient({
-        baseUrl: baseUrl.replace(/\/+$/, ''),
-        accountId: accountId ?? 0,
-        apiAccessToken,
-      } as ChatwootConfig)
+      const client = new ChatwootClient(
+        {
+          baseUrl: baseUrl.replace(/\/+$/, ''),
+          accountId: accountId ?? 0,
+          apiAccessToken,
+        } as ChatwootConfig,
+        outbound,
+      )
 
       let accounts: Awaited<ReturnType<ChatwootClient['accounts']>>
       try {
@@ -267,7 +288,7 @@ export async function integrationRoutes(app: FastifyInstance) {
         body: z.object({
           url: z.string().url(),
           secret: z.string().min(16).optional(),
-          headers: z.record(z.string()).optional(),
+          headers: z.record(z.string(), z.string()).optional(),
           timeoutMs: z.coerce.number().int().min(500).max(30_000).optional(),
           replyPath: z.string().optional(),
         }),
@@ -280,7 +301,7 @@ export async function integrationRoutes(app: FastifyInstance) {
             raw: z.string(),
             diagnosis: z.string().nullable(),
             /** What was posted, for whoever builds the flow on the other side. */
-            sentPayload: z.record(z.unknown()),
+            sentPayload: z.record(z.string(), z.unknown()),
           }),
         },
       },
@@ -292,12 +313,10 @@ export async function integrationRoutes(app: FastifyInstance) {
        * of whatever it fetched. Before the check it read the LAN router's home
        * page on the public demo.
        */
-      await assertPublicTarget(config.url, {
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-      })
+      await assertPublicTarget(config.url, outbound)
 
       try {
-        const result = await new HttpConnector(config).send(TEST_EVENT)
+        const result = await new HttpConnector(config, outbound).send(TEST_EVENT)
 
         return {
           ok: result.diagnosis === null,
@@ -336,7 +355,7 @@ export async function integrationRoutes(app: FastifyInstance) {
         description:
           'Tests the connection before saving. PUT because the set counts as a whole: a new token with the old inbox id is broken configuration, not partial.',
         params: z.object({ id: z.string().uuid(), kind: z.enum(['chatwoot', 'typebot', 'http']) }),
-        body: z.record(z.unknown()),
+        body: z.record(z.string(), z.unknown()),
         response: {
           200: z.object({
             integration: integrationSchema,
@@ -415,7 +434,7 @@ export async function integrationRoutes(app: FastifyInstance) {
        * Checked after parsing, so the URL being validated is the normalized one
        * — the same string the dispatcher will fetch, not what arrived.
        */
-      await assertTargets(kind, config, app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS)
+      await assertTargets(kind, config, outbound)
       const { detail } = await verify(kind, config)
 
       const integration = await saveIntegration(app.db, encryptionKey, {
@@ -455,7 +474,8 @@ export async function integrationRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      if (!(await deleteIntegration(app.db, auth.orgId, request.params.id))) {
+      const within = scopeCondition(auth, schema.integrations.sessionId)
+      if (!(await deleteIntegration(app.db, auth.orgId, request.params.id, within))) {
         throw notFound('Integration not found.')
       }
       return reply.code(204).send(null)
@@ -580,7 +600,8 @@ async function processar(
      * Chatwoot redelivers a webhook when it does not get a 200 in time; without
      * this key, a redelivery would send the same reply to the customer twice.
      */
-    clientMessageId: `chatwoot:${event.id}`,
+    // Per integration: two Chatwoot inboxes in one org can reuse message ids.
+    clientMessageId: `chatwoot:${integrationId}:${event.id}`,
     type: 'text',
     payload: { text: content },
     maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
@@ -599,18 +620,18 @@ async function processar(
 async function assertTargets(
   kind: IntegrationKind,
   config: unknown,
-  allowPrivate: boolean,
+  policy: TargetPolicy,
 ): Promise<void> {
   const values = config as { baseUrl?: unknown; url?: unknown }
 
   if (kind === 'http' && typeof values.url === 'string') {
-    await assertPublicTarget(values.url, { allowPrivate })
+    await assertPublicTarget(values.url, policy)
     return
   }
 
   if (typeof values.baseUrl === 'string') {
     await assertPublicTarget(values.baseUrl, {
-      allowPrivate,
+      ...policy,
       field: kind === 'chatwoot' ? 'Chatwoot address' : 'Typebot address',
     })
   }

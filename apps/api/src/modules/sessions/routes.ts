@@ -2,10 +2,11 @@ import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import QRCode from 'qrcode'
 import { z } from 'zod'
-import type { AuthContext } from '../../auth/plugin'
 import { requireAuth } from '../../auth/plugin'
+import { assertSessionInScope, assertUnscoped, loadSession } from '../../auth/scope'
 import { saveCloudApiCredentials } from '../../engines/cloud-api/credentials'
 import { badRequest, conflict, notFound } from '../../lib/errors'
+import { redactSessionDeliveries } from '../../messaging/persistence'
 import { SessionRepository } from '../../repos/sessions'
 
 const engineField = z.enum(['baileys', 'cloud_api', 'wwebjs', 'whatsmeow', 'simulator'])
@@ -33,19 +34,6 @@ const sessionSchema = z.object({
   running: z.boolean().describe('Whether any node in the cluster holds the session now.'),
   runningHere: z.boolean().describe('Whether this node is the one holding it.'),
 })
-
-/**
- * An API key with `sessionScope` only sees the sessions listed in it.
- *
- * Outside the scope it answers 404, not 403: a 403 would confirm the session
- * exists, and a session's existence is already information the key should not
- * have.
- */
-function assertInScope(auth: AuthContext, sessionId: string): void {
-  if (auth.sessionScope && !auth.sessionScope.includes(sessionId)) {
-    throw notFound('Session not found.')
-  }
-}
 
 export async function sessionRoutes(app: FastifyInstance) {
   const route = app.withTypeProvider<ZodTypeProvider>()
@@ -87,7 +75,7 @@ export async function sessionRoutes(app: FastifyInstance) {
               z.object({
                 engine: engineField,
                 available: z.boolean(),
-                capabilities: z.record(z.boolean()).nullable(),
+                capabilities: z.record(z.string(), z.boolean()).nullable(),
               }),
             ),
           }),
@@ -110,6 +98,9 @@ export async function sessionRoutes(app: FastifyInstance) {
                   reactions: true,
                   editMessage: true,
                   freeformMessaging: true,
+                  mediaSend: true,
+                  mediaReceive: false,
+                  history: false,
                 },
               },
             ]
@@ -126,6 +117,9 @@ export async function sessionRoutes(app: FastifyInstance) {
             reactions: true,
             editMessage: true,
             freeformMessaging: true,
+            mediaSend: true,
+            mediaReceive: true,
+            history: true,
           },
         },
         {
@@ -141,6 +135,9 @@ export async function sessionRoutes(app: FastifyInstance) {
             editMessage: false,
             // Outside the 24 h window, only a Meta-approved template.
             freeformMessaging: false,
+            mediaSend: true,
+            mediaReceive: false,
+            history: false,
           },
         },
         { engine: 'wwebjs' as const, available: false, capabilities: null },
@@ -166,6 +163,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
+      assertUnscoped(auth, 'create sessions')
       const repo = new SessionRepository(app.db, auth.orgId)
 
       /*
@@ -230,7 +228,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      assertSessionInScope(auth, request.params.id)
 
       const session = await new SessionRepository(app.db, auth.orgId).findById(request.params.id)
       if (!session) throw notFound('Session not found.')
@@ -252,7 +250,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      assertSessionInScope(auth, request.params.id)
 
       const repo = new SessionRepository(app.db, auth.orgId)
       if (!(await repo.findById(request.params.id))) {
@@ -262,6 +260,8 @@ export async function sessionRoutes(app: FastifyInstance) {
       // Close the socket first; the database cascade takes credentials and events.
       await app.sessions.stopAnywhere(auth.orgId, request.params.id)
       await repo.remove(request.params.id)
+      // What the webhook queue still holds about this session goes with it.
+      await redactSessionDeliveries(app.db, auth.orgId, request.params.id)
 
       return reply.code(204).send(null)
     },
@@ -304,7 +304,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      assertSessionInScope(auth, request.params.id)
 
       const repo = new SessionRepository(app.db, auth.orgId)
       const session = await repo.findById(request.params.id)
@@ -354,7 +354,8 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      // Ownership first: before, a foreign session running here answered 409.
+      await loadSession(app.db, auth, request.params.id)
 
       await app.sessions.start(auth.orgId, request.params.id)
       return reply.code(202).send({ id: request.params.id, status: 'connecting' })
@@ -376,7 +377,12 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      /*
+       * The session has to be this org's before anything is stopped: the
+       * manager acts by session id, and an operator of another org used to
+       * stop, log out or read the QR of any session whose id they had.
+       */
+      await loadSession(app.db, auth, request.params.id)
 
       await app.sessions.stopAnywhere(auth.orgId, request.params.id)
       return { id: request.params.id, status: 'disconnected' }
@@ -398,7 +404,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      await loadSession(app.db, auth, request.params.id)
 
       await app.sessions.stopAnywhere(auth.orgId, request.params.id, { logout: true })
       return { id: request.params.id, status: 'logged_out' }
@@ -425,9 +431,9 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      await loadSession(app.db, auth, request.params.id)
 
-      const qr = await app.sessions.currentQr(request.params.id)
+      const qr = await app.sessions.currentQr(auth.orgId, request.params.id)
       if (!qr) {
         throw notFound('No QR available. The session has to be started and waiting for pairing.')
       }
@@ -458,7 +464,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      assertSessionInScope(auth, request.params.id)
 
       const session = await new SessionRepository(app.db, auth.orgId).findById(request.params.id)
       if (!session) throw notFound('Session not found.')
@@ -499,7 +505,7 @@ export async function sessionRoutes(app: FastifyInstance) {
                   .nullable()
                   .describe('Stable slug for `cause`, for callers that render their own wording.'),
                 detail: z
-                  .record(z.unknown())
+                  .record(z.string(), z.unknown())
                   .nullable()
                   .describe('The values behind `cause`, when it has any.'),
                 nodeId: z.string().nullable(),
@@ -512,7 +518,7 @@ export async function sessionRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      assertInScope(auth, request.params.id)
+      assertSessionInScope(auth, request.params.id)
 
       const repo = new SessionRepository(app.db, auth.orgId)
       if (!(await repo.findById(request.params.id))) {

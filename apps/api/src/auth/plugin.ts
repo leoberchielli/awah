@@ -6,6 +6,7 @@ import { findApiKeyByPrefix, touchApiKey } from '../repos/api-keys'
 import { IdentityRepository } from '../repos/identity'
 import { bearerFrom, parseApiKey } from './api-key'
 import { apiKeyCan, apiKeyDenied, can, type Permission, type Role } from './rbac'
+import { assertSessionInScope } from './scope'
 
 export const SESSION_COOKIE = 'awah_session'
 /** Picks the organization when the user belongs to more than one. */
@@ -113,7 +114,7 @@ async function authFromSession(
   }
 }
 
-async function resolveAuth(
+export async function resolveAuth(
   app: FastifyInstance,
   request: FastifyRequest,
 ): Promise<AuthContext | null> {
@@ -160,6 +161,23 @@ export const authPlugin = fp(
               ? 'API keys do not run this operation, whatever their role — use a user session.'
               : `Your role (${context.role}) does not cover this operation.`,
           )
+        }
+
+        /*
+         * A key limited to some sessions, checked here and not route by
+         * route: every `/v1/sessions/:id…` route and every `sessionId` in the
+         * query answer 404 outside the scope, before the handler runs.
+         */
+        if (context.sessionScope) {
+          const params = (request.params ?? {}) as Record<string, unknown>
+          if (
+            request.routeOptions.url?.startsWith('/v1/sessions/:id') &&
+            typeof params.id === 'string'
+          ) {
+            assertSessionInScope(context, params.id)
+          }
+          const query = (request.query ?? {}) as Record<string, unknown>
+          if (typeof query.sessionId === 'string') assertSessionInScope(context, query.sessionId)
         }
       }
     })

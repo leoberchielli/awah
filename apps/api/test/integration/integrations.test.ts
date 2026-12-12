@@ -10,6 +10,9 @@ import { IntegrationDispatcher } from '../../src/integrations/dispatcher'
 import { findLink } from '../../src/integrations/links'
 import { type SeededOrg, seedOrg } from './helpers'
 
+/** Every test host resolves to a public address, so the outbound guard lets it through. */
+const publicDns = async () => ['93.184.216.34']
+
 const hasInfra = Boolean(process.env.DATABASE_URL && process.env.REDIS_URL)
 
 const CHAT_ID = '5511988887777@s.whatsapp.net'
@@ -57,7 +60,9 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
       encryptionKey,
       logger: { info: () => {}, warn: () => {}, error: () => {} },
       maxAttempts: 5,
-      chatwootFactory: (config) => new ChatwootClient(config, { fetch: fetchImpl }),
+      targets: {},
+      chatwootFactory: (config) =>
+        new ChatwootClient(config, { fetch: fetchImpl, resolve: publicDns }),
     })
   }
 
@@ -239,7 +244,7 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
         return rows.length > before ? rows : null
       })
 
-      const newRow = after?.find((l) => l.clientMessageId === 'chatwoot:1001')
+      const newRow = after?.find((l) => l.clientMessageId === `chatwoot:${integrationId}:1001`)
       expect(newRow?.chatId).toBe(CHAT_ID)
       expect((newRow?.payload as { text?: string })?.text).toBe('agent reply')
     })
@@ -255,7 +260,9 @@ describe.skipIf(!hasInfra)('integrations with external tools', () => {
       await webhook(agentReply(2002))
 
       const duplicates = await wait(async () => {
-        const rows = (await queue()).filter((l) => l.clientMessageId === 'chatwoot:2002')
+        const rows = (await queue()).filter(
+          (l) => l.clientMessageId === `chatwoot:${integrationId}:2002`,
+        )
         return rows.length > 0 ? rows : null
       })
 

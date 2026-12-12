@@ -1,7 +1,9 @@
+import { schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { requireAuth } from '../../auth/plugin'
+import { scopeCondition } from '../../auth/scope'
 import { notFound } from '../../lib/errors'
 import { RiskRepository } from '../../repos/risk'
 import { SessionRepository } from '../../repos/sessions'
@@ -35,7 +37,7 @@ export async function riskRoutes(app: FastifyInstance) {
                   max: z.number(),
                   detail: z.string().describe('The fact in English prose.'),
                   values: z
-                    .record(z.number())
+                    .record(z.string(), z.number())
                     .describe(
                       'The numbers behind `detail`, for callers that render their own wording.',
                     ),
@@ -176,7 +178,10 @@ export async function riskRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
-      const events = await new RiskRepository(app.db, auth.orgId).list(request.query)
+      const events = await new RiskRepository(app.db, auth.orgId).list({
+        ...request.query,
+        within: scopeCondition(auth, schema.riskEvents.sessionId),
+      })
       return { events }
     },
   )

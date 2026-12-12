@@ -15,7 +15,7 @@ import {
   scenarioForSessionName,
   scenarioFromConfig,
 } from '../engines/simulator/scenario'
-import type { EngineAdapter, EngineEvent } from '../engines/types'
+import type { EngineAdapter, EngineEvent, MessageKeyRef } from '../engines/types'
 
 import { badRequest, conflict, notFound } from '../lib/errors'
 import { SessionRepository } from '../repos/sessions'
@@ -48,6 +48,8 @@ export interface SessionManagerDeps {
   encryptionKey: Buffer
   /** Baileys is very noisy; by default it is kept quiet. */
   engineLogLevel: string
+  /** Days of history sync kept by Baileys sessions. */
+  historyDays?: number
   maxReconnectAttempts?: number
   lease: SessionLease
   qrCache: QrCache
@@ -63,6 +65,12 @@ interface RunningSession {
   timer: NodeJS.Timeout | null
   /** Periodic renewal of ownership. */
   leaseTimer: NodeJS.Timeout | null
+  /** Last moment the lease was known to be ours: acquired or renewed. */
+  leaseConfirmedAt: number
+  /** A renewal still waiting on Redis; a hung one does not start another. */
+  renewing: boolean
+  /** Checks the lease deadline on its own clock, answer from Redis or not. */
+  leaseWatch: NodeJS.Timeout | null
   /** Stops automatic reconnection from reviving a session we told to stop. */
   stopping: boolean
   qrAnnounced: boolean
@@ -78,6 +86,15 @@ interface RunningSession {
  * `shutdown`, which wave 4 extends to release the lease instead of only closing
  * down.
  */
+/** Operations routed to the node holding the session (see `engineOpAnywhere`). */
+export type EngineOp =
+  | { op: 'checkNumbers'; phones: string[] }
+  | { op: 'profilePicture'; jid: string }
+  | { op: 'listGroups' }
+  | { op: 'markRead'; keys: MessageKeyRef[] }
+  | { op: 'resolvePhone'; jid: string }
+  | { op: 'refreshMedia'; descriptor: string }
+
 export type MessageEventHandler = (
   context: { orgId: string; sessionId: string },
   event: Extract<EngineEvent, { type: 'message.received' | 'message.status' }>,
@@ -178,9 +195,11 @@ export class SessionManager {
    * session is pairing on another replica — the pairing request can land on any
    * node.
    */
-  async currentQr(sessionId: string): Promise<string | null> {
-    const local = this.running.get(sessionId)?.adapter.currentQr()
-    if (local) return local
+  async currentQr(orgId: string, sessionId: string): Promise<string | null> {
+    const entry = this.running.get(sessionId)
+    if (entry) return entry.orgId === orgId ? entry.adapter.currentQr() : null
+    // Not running here: only a session of this org may read the shared cache.
+    if (!(await this.repo(orgId).findById(sessionId))) return null
     return this.deps.qrCache.read(sessionId)
   }
 
@@ -192,11 +211,14 @@ export class SessionManager {
    * `desired_state` was left at 'running'.
    */
   async start(orgId: string, sessionId: string): Promise<void> {
+    // Ownership before state: a 409 for another org's session confirmed it exists.
+    if (!(await this.repo(orgId).setDesiredState(sessionId, 'running'))) {
+      throw notFound('Session not found.')
+    }
     if (this.running.has(sessionId)) {
       throw conflict('This session is already running.')
     }
 
-    await this.repo(orgId).setDesiredState(sessionId, 'running')
     await this.launch(orgId, sessionId)
   }
 
@@ -239,6 +261,8 @@ export class SessionManager {
      * confusing symptom this protocol has. The SET NX guarantees that only one
      * node wins, even if they all try in the same millisecond.
      */
+    // The lease can only be younger than this: the watchdog's first deadline counts from here.
+    const acquiringAt = Date.now()
     if (!(await this.deps.lease.acquire(sessionId))) {
       const owner = await this.deps.lease.owner(sessionId)
       throw conflict(
@@ -313,6 +337,7 @@ export class SessionManager {
           base: { sessionId, component: 'baileys' },
         }),
         onEvent,
+        historyDays: this.deps.historyDays,
       })
       clearAuth = auth.clear
     }
@@ -323,6 +348,9 @@ export class SessionManager {
       attempts: 0,
       timer: null,
       leaseTimer: null,
+      leaseConfirmedAt: acquiringAt,
+      renewing: false,
+      leaseWatch: null,
       stopping: false,
       qrAnnounced: false,
       clearAuth,
@@ -331,13 +359,17 @@ export class SessionManager {
 
     // Starts serving stop, logout and pairing code coming from other replicas.
     await this.deps.commands.claim(sessionId, (request) =>
-      this.handleCommand(orgId, sessionId, request.command, request.payload),
+      this.handleRemote(orgId, sessionId, request),
     )
 
     entry.leaseTimer = setInterval(() => {
       void this.renewLease(orgId, sessionId)
     }, this.leaseRenewMs)
     entry.leaseTimer.unref()
+    entry.leaseWatch = setInterval(() => {
+      void this.watchLease(orgId, sessionId)
+    }, this.leaseWatchMs())
+    entry.leaseWatch.unref()
 
     await repo.setStatus(sessionId, 'connecting', { ownerNodeId: this.deps.nodeId })
     await repo.recordEvent({
@@ -377,30 +409,99 @@ export class SessionManager {
    * replica may already have taken over, and two sockets on the same number
    * knock each other down.
    */
+  /**
+   * How long before the lease could expire the socket goes down: a fifth of
+   * the TTL, at most three seconds. The lease expires in Redis whether or not
+   * Redis answers us, and another node can adopt only after it expires, so
+   * stepping down this much earlier means two sockets never coexist.
+   */
+  private leaseSafetyMs(): number {
+    return Math.min(Math.floor(this.deps.lease.ttl / 5), 3000)
+  }
+
+  private leaseWatchMs(): number {
+    return Math.max(50, Math.floor(this.leaseSafetyMs() / 2))
+  }
+
+  /**
+   * Fail closed, on a clock of our own. Waiting for the renewal to fail is not
+   * enough: a partition that drops packets never answers at all, and the node
+   * would keep its socket while another adopts the session.
+   */
+  private async watchLease(orgId: string, sessionId: string): Promise<void> {
+    const current = this.running.get(sessionId)
+    if (!current) return
+    const deadline = current.leaseConfirmedAt + this.deps.lease.ttl - this.leaseSafetyMs()
+    if (Date.now() >= deadline) await this.stepDown(orgId, sessionId)
+  }
+
   private async renewLease(orgId: string, sessionId: string): Promise<void> {
+    const current = this.running.get(sessionId)
+    if (!current || current.renewing) return
+
+    current.renewing = true
+    const startedAt = Date.now()
     try {
-      if (await this.deps.lease.renew(sessionId)) return
+      // Bounded: a renewal that has not answered by then is not coming.
+      const limit = Math.min(this.leaseRenewMs, Math.floor(this.deps.lease.ttl / 3))
+      const renewed = await Promise.race([
+        this.deps.lease.renew(sessionId),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), limit).unref()),
+      ])
+      if (renewed === true) {
+        // From when the renewal was sent: Redis extended the lease no later than that.
+        current.leaseConfirmedAt = startedAt
+        return
+      }
+      if (renewed === 'timeout') {
+        this.deps.logger.error({ sessionId }, 'ownership renewal did not answer')
+        return
+      }
     } catch (error) {
       this.deps.logger.error({ err: error, sessionId }, 'failed to renew ownership')
       return
+    } finally {
+      current.renewing = false
     }
 
+    // Redis answered: the lease is someone else's now.
+    await this.stepDown(orgId, sessionId)
+  }
+
+  /**
+   * Lets go of a session whose lease is gone or may be gone. The socket closes
+   * first; the Redis cleanup after it is best effort, because Redis may be the
+   * thing that is unreachable and must not hold the socket open.
+   */
+  private async stepDown(orgId: string, sessionId: string): Promise<void> {
+    const entry = this.running.get(sessionId)
+    if (!entry) return
     this.deps.logger.warn({ sessionId }, 'ownership lost, releasing session')
 
-    const entry = this.running.get(sessionId)
-    if (entry) entry.stopping = true
+    entry.stopping = true
+    this.running.delete(sessionId)
+    if (entry.timer) clearTimeout(entry.timer)
+    if (entry.leaseTimer) clearInterval(entry.leaseTimer)
+    if (entry.leaseWatch) clearInterval(entry.leaseWatch)
 
-    await this.teardown(sessionId)
-    await entry?.adapter.disconnect()
-
-    const repo = this.repo(orgId)
-    await repo.recordEvent({
-      sessionId,
-      type: 'lease_lost',
-      cause: 'Ownership expired and was taken over by another node',
-      causeCode: 'ownership_lost',
-      nodeId: this.deps.nodeId,
+    await entry.adapter.disconnect().catch((error) => {
+      this.deps.logger.warn({ err: error, sessionId }, 'failed to close the socket')
     })
+
+    void Promise.allSettled([
+      this.deps.commands.unclaim(sessionId),
+      this.deps.lease.release(sessionId),
+    ])
+
+    await this.repo(orgId)
+      .recordEvent({
+        sessionId,
+        type: 'lease_lost',
+        cause: 'Ownership expired and was taken over by another node',
+        causeCode: 'ownership_lost',
+        nodeId: this.deps.nodeId,
+      })
+      .catch(() => undefined)
   }
 
   /** Tears down the local state without touching the database or the socket. */
@@ -410,9 +511,28 @@ export class SessionManager {
 
     if (entry?.timer) clearTimeout(entry.timer)
     if (entry?.leaseTimer) clearInterval(entry.leaseTimer)
+    if (entry?.leaseWatch) clearInterval(entry.leaseWatch)
 
     await this.deps.commands.unclaim(sessionId)
-    await this.deps.lease.release(sessionId)
+    // Best effort: with Redis down the lease expires on its own anyway, and a
+    // failure here must not keep the socket below from closing.
+    await this.deps.lease.release(sessionId).catch((error) => {
+      this.deps.logger.warn({ err: error, sessionId }, 'failed to release ownership')
+    })
+  }
+
+  /**
+   * A command from another replica runs only for the org it names. The routes
+   * already load the session by org and the bus is sealed; this is the second
+   * check, so the owner never acts on a session for an org that is not its own.
+   */
+  private async handleRemote(
+    orgId: string,
+    sessionId: string,
+    request: { orgId: string; command: string; payload?: Record<string, unknown> },
+  ): Promise<unknown> {
+    if (request.orgId !== orgId) throw notFound('Session not found.')
+    return this.handleCommand(orgId, sessionId, request.command, request.payload)
   }
 
   /** Runs a command that arrived from another replica. */
@@ -436,6 +556,9 @@ export class SessionManager {
         return { code: await this.requestPairingCode(orgId, sessionId, phoneNumber) }
       }
 
+      case 'engine':
+        return this.runEngineOp(sessionId, payload as unknown as EngineOp)
+
       default:
         throw new Error(`unknown command: ${command}`)
     }
@@ -443,8 +566,17 @@ export class SessionManager {
 
   async stop(orgId: string, sessionId: string, options?: { logout?: boolean }): Promise<void> {
     const repoInicial = this.repo(orgId)
-    // The intent is written even if the session runs on another node.
-    await repoInicial.setDesiredState(sessionId, 'stopped')
+    /*
+     * The intent is written even if the session runs on another node — and
+     * it is the ownership check: the effects below key only on the session id,
+     * so a session that is not this org's stops here, refused, instead of
+     * being cleared while the org-scoped writes match nothing.
+     */
+    if (!(await repoInicial.setDesiredState(sessionId, 'stopped'))) {
+      throw notFound('Session not found.')
+    }
+    const running = this.running.get(sessionId)
+    if (running && running.orgId !== orgId) throw notFound('Session not found.')
     await this.deps.qrCache.clear(sessionId)
 
     const entry = this.running.get(sessionId)
@@ -513,11 +645,14 @@ export class SessionManager {
     }
 
     // The receiving node writes the intent, so it holds even if routing fails.
-    await this.repo(orgId).setDesiredState(sessionId, 'stopped')
+    if (!(await this.repo(orgId).setDesiredState(sessionId, 'stopped'))) {
+      throw notFound('Session not found.')
+    }
 
     const response = await this.deps.commands.send({
       sessionId,
       orgId,
+      ownerNodeId: owner,
       command: options?.logout ? 'logout' : 'stop',
     })
 
@@ -544,6 +679,7 @@ export class SessionManager {
     const response = await this.deps.commands.send({
       sessionId,
       orgId,
+      ownerNodeId: owner,
       command: 'pairing-code',
       payload: { phoneNumber },
     })
@@ -557,6 +693,66 @@ export class SessionManager {
       throw conflict('The owner node returned an unexpected response.')
     }
     return code
+  }
+
+  /** Runs an operation against the live adapter on this node. */
+  private async runEngineOp(sessionId: string, op: EngineOp): Promise<unknown> {
+    const adapter = this.running.get(sessionId)?.adapter
+    if (!adapter) throw badRequest('The session is not running.')
+
+    const unsupported = () =>
+      badRequest(`The ${adapter.engine} engine does not support this operation.`)
+
+    switch (op?.op) {
+      case 'checkNumbers':
+        if (!adapter.checkNumbers) throw unsupported()
+        return adapter.checkNumbers(op.phones)
+      case 'profilePicture':
+        if (!adapter.profilePicture) throw unsupported()
+        return { url: await adapter.profilePicture(op.jid) }
+      case 'listGroups':
+        if (!adapter.listGroups) throw unsupported()
+        return adapter.listGroups()
+      case 'markRead':
+        if (!adapter.markRead) throw unsupported()
+        await adapter.markRead(op.keys)
+        return { ok: true }
+      case 'resolvePhone':
+        return { phone: adapter.resolvePhone ? await adapter.resolvePhone(op.jid) : null }
+      case 'refreshMedia':
+        if (!adapter.refreshMedia) throw unsupported()
+        return { descriptor: await adapter.refreshMedia(op.descriptor) }
+      default:
+        throw badRequest('Unknown engine operation.')
+    }
+  }
+
+  /**
+   * An operation that needs the live connection, run on whichever node holds
+   * the session. Same routing as the pairing code: local when the session is
+   * here, over the command bus otherwise.
+   */
+  async engineOpAnywhere<T = unknown>(orgId: string, sessionId: string, op: EngineOp): Promise<T> {
+    if (this.running.has(sessionId)) {
+      return (await this.runEngineOp(sessionId, op)) as T
+    }
+
+    const owner = await this.deps.lease.owner(sessionId)
+    if (!owner || owner === this.deps.nodeId) {
+      throw badRequest('The session is not running. Start it first.')
+    }
+
+    const response = await this.deps.commands.send({
+      sessionId,
+      orgId,
+      ownerNodeId: owner,
+      command: 'engine',
+      payload: op as unknown as Record<string, unknown>,
+    })
+    if (!response.ok) {
+      throw badRequest(response.error ?? `Node ${owner} could not run the operation.`)
+    }
+    return response.result as T
   }
 
   /** The node that holds the session right now, or null if it is free. */

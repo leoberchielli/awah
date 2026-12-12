@@ -1,5 +1,5 @@
 import { count, eq, schema } from '@awah/db'
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
 import fp from 'fastify-plugin'
 import { forbidden } from '../lib/errors'
 import { enforceDemo } from './guard'
@@ -149,12 +149,11 @@ async function reset(app: FastifyInstance, deps: Parameters<typeof resetDemo>[0]
  */
 const DEMO_SESSION_CEILING = 12
 
-async function enforceSessionCeiling(
-  app: FastifyInstance,
-  request: { method: string; url: string },
-): Promise<void> {
-  const path = request.url.split('?')[0] ?? request.url
-  if (request.method.toUpperCase() !== 'POST' || path !== '/v1/sessions') return
+async function enforceSessionCeiling(app: FastifyInstance, request: FastifyRequest): Promise<void> {
+  // The matched route, not the raw URL: `/v1/%73essions` reaches the same handler.
+  if (request.method.toUpperCase() !== 'POST' || request.routeOptions?.url !== '/v1/sessions') {
+    return
+  }
 
   const [row] = await app.db
     .select({ total: count() })

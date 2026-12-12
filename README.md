@@ -25,11 +25,20 @@ losing the number"**.
 
 ```bash
 curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose.yml
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
 docker compose up -d
 ```
 
-Then open `http://localhost:2900`. There is no configuration file to write and
-no curl to run: the dashboard walks you through the first organization, the
+The `.env` holds secrets generated on your machine — the compose file has none
+of its own, so nothing published in this repository ends up protecting your
+data. Then open `http://localhost:2900`. There is nothing else to configure: the
+dashboard walks you through the first organization, the
 first number and the first integration.
 
 ![The AWAH dashboard: delivery funnel, throughput, risk engine decisions, and a
@@ -287,6 +296,16 @@ curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose
 ```
 
 ```bash
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
+```
+
+```bash
 docker compose up -d
 ```
 
@@ -314,7 +333,7 @@ pnpm install
 Bring up only the dependencies and run the API on the host, with hot reload:
 
 ```bash
-docker compose up -d postgres redis
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
 ```bash
@@ -521,8 +540,10 @@ what is being avoided.
 curl -X POST .../messages -H 'x-awah-bypass-risk: true' ...
 ```
 
-Cuts the line, on the caller's own responsibility. It is recorded in
-`risk_events` like any other decision.
+Cuts the line, on the caller's own responsibility. It needs the admin role
+(permission `message:bypass_risk`; an operator key gets 403), every use is
+logged with who asked, and it is recorded in `risk_events` like any other
+decision.
 
 `RISK_ENGINE_ENABLED=false` turns everything off. Only use it with a disposable
 number.
@@ -694,6 +715,20 @@ injecting fake messages into any customer's account. The check is an HMAC over
 the **raw bytes** of the body, not over re-serialized JSON: re-serializing
 produces similar bytes, not identical ones, and the HMAC would fail
 intermittently and inexplicably.
+
+### Where the gateway will deliver
+
+Webhook URLs, integration addresses and `media.url` reach **public addresses
+only**, checked at every request and with the connection pinned to the address
+that was checked (no DNS rebinding, redirects re-checked hop by hop). An
+internal receiver is named as an exact `host:port`:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+`media.url` never reaches a private address, allowlist or not. Details in
+[SECURITY.md](SECURITY.md).
 
 ## Integrations
 
@@ -869,9 +904,28 @@ operations would work or not depending on which node the load balancer picked.
 | --- | --- | --- |
 | `NODE_ID` | hostname | The replica's identity in the cluster |
 | `LEASE_TTL_MS` | 15000 | How long ownership survives without renewal |
-| `LEASE_RENEW_MS` | 5000 | Renewal interval |
+| `LEASE_RENEW_MS` | 5000 | Renewal interval; at most a third of `LEASE_TTL_MS` (the boot refuses more) |
 | `FAILOVER_SCAN_MS` | 10000 | Sweep for orphaned sessions |
 | `COMMAND_TIMEOUT_MS` | 10000 | Wait for a response from another node |
+
+**Limits per tenant.** One organization cannot use up the send slots, webhook
+slots or integration calls the others need: each has a fixed share per
+organization, a reserve for organizations with nothing in flight, and the
+organization served longest ago goes first.
+
+| Variable | Default | What it bounds |
+| --- | --- | --- |
+| `OUTBOX_ORG_SHARE` / `OUTBOX_RESERVE_SHARE` | 0.2 / 0.2 | Share of the send slots one organization may hold (across replicas) / kept for organizations with nothing in flight |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends in flight per session |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | The same for webhook deliveries |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Integration turns kept for organizations with nothing in flight |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
+| `INTEGRATION_MAX_INFLIGHT` / `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 32 / 8 | Integration calls on incoming messages, node / organization |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Messages waiting for an integration turn; past these the forward is dropped and logged |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each integration call |
+
+Details in [docs/production.md](docs/production.md#limits-per-tenant).
 
 ## Architecture
 

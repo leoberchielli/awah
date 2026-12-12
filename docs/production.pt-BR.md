@@ -34,11 +34,30 @@ TRUST_PROXY=10.0.0.0/8,172.16.0.0/12
 
 `TRUST_PROXY=true` funciona, mas confia em `X-Forwarded-For` vindo de qualquer
 lugar. Se alguém alcançar a porta da aplicação sem passar pelo proxy, escolhe o
-próprio IP a cada requisição e nunca bate no rate limit.
+próprio IP a cada requisição e nunca bate no rate limit. Contagem de saltos
+(`TRUST_PROXY=2`) é recusada no boot: não distingue o proxy de um cliente
+direto, e o fastify deixou de aceitá-la.
 
-**Postgres e Redis fora da internet.** O `docker-compose.yml` publica as duas
-portas para facilitar desenvolvimento. Em produção, remova os blocos `ports` dos
-dois serviços.
+**Postgres e Redis fora da internet.** O `docker-compose.yml` não publica
+nenhum dos dois, e ambos exigem senha vinda do `.env` (`POSTGRES_PASSWORD`,
+`REDIS_PASSWORD`). Só o override de desenvolvimento os publica, em 127.0.0.1.
+Uma instância criada antes disso usava a senha fixa `awah`: o Postgres mantém a
+senha com que foi inicializado, então defina `POSTGRES_PASSWORD=awah` para esse
+volume ou troque-a com `ALTER USER awah PASSWORD '…'` antes de atualizar.
+
+**Receptores internos nomeados com exatidão.** Webhooks e integrações só
+alcançam endereço público, conferido a cada requisição e com a conexão presa ao
+endereço conferido. Quando o receptor é interno — o sistema que você integra,
+na mesma rede Docker — nomeie-o como `host:porta` exato:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+Sem curinga, sem CIDR; o mesmo host em outra porta é recusado, e o `media.url`
+nunca alcança endereço privado, diga a lista o que disser (arquivo interno vai
+em base64). `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` abria todo endereço
+privado; em produção o boot recusa.
 
 **`ALLOW_OPEN_REGISTRATION` fechado depois do setup.** Ele vem ligado por
 padrão, e precisa vir: sem isso a tela de setup recusa a única organização que
@@ -164,6 +183,40 @@ AWAH_IMAGE=ghcr.io/leoberchielli/awah:1.0.0
 `GET /health` devolve a versão e o commit que estão rodando, para não haver
 dúvida sobre o que está no ar.
 
+**Atualizar passando pelas migrações 0009–0013 (versão de segurança).** Elas
+mudam as chaves únicas em que o código grava, então, nesta atualização:
+
+1. **Pare todas as réplicas antes de o `migrate` rodar.** Uma réplica antiga
+   ainda de pé depois de 0009/0012 grava com `ON CONFLICT` em chaves que não
+   existem mais e falha com `42P10` — toda mensagem recebida e todo envio que
+   ela tratar se perde até ela ser substituída. Atualização rolante não vale
+   aqui.
+2. **Reserve janela de manutenção em bancos grandes.** A 0009 cria dois
+   índices únicos e um comum em `messages` e preenche `from_jid`; a 0010
+   também atualiza `messages`. As duas travam a tabela enquanto rodam.
+3. **A 0010 não desfaz o que o bug antigo já fez.** Antes dela, uma cópia
+   reentregue podia trazer de volta o descritor de mídia de uma mensagem cujo
+   conteúdo a retenção apagou, sem prazo. A migração não distingue com
+   certeza essa linha de uma gravada com "guardar para sempre"
+   (`retention_days = -1`) e não mexe nelas. Para organizações com retenção
+   diferente de -1, linha com mídia, sem prazo e sem corpo só pode vir desse
+   bug — isto as limpa (uma org que trocou de -1 para retenção finita guarda
+   linhas antigas sem prazo legitimamente; exclua-a):
+
+```sql
+-- Rows the old purge erased (body gone, expiry cleared) whose media
+-- descriptor a redelivered copy brought back. Review the count first.
+SELECT count(*) FROM messages m JOIN orgs o ON o.id = m.org_id
+WHERE m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+
+UPDATE messages m SET media_ref = NULL, media_file_name = NULL,
+       content_purged_at = coalesce(m.content_purged_at, now())
+FROM orgs o
+WHERE o.id = m.org_id AND m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+```
+
 Com várias réplicas, atualize uma por vez. Enquanto uma reinicia, o lease das
 sessões dela expira em 15 s e outra assume — a janela é a mesma do failover.
 
@@ -180,6 +233,51 @@ gh attestation verify oci://ghcr.io/leoberchielli/awah:1.0.0 --owner leoberchiel
 A attestation prova que aquela imagem saiu daquele commit, por aquele workflow.
 Quem roda um gateway com as credenciais dos próprios clientes dentro tem motivo
 de sobra para conferir isso antes de subir.
+
+## Limites por tenant
+
+Uma organização não pode esgotar o que as outras precisam. As vagas de envio,
+as de entrega de webhook e as vezes nas integrações seguem as mesmas três
+regras:
+
+- **Teto fixo por organização**: uma fração das vagas do nó, igual qualquer
+  que seja a ordem de chegada dos tenants.
+- **Reserva**: uma fração das vagas que só uma organização sem nada em
+  andamento pode tomar, um item por vez. Uma sessão sem nada em andamento,
+  numa organização já atendida, também pode tomar uma vaga reservada enquanto
+  mais da metade da reserva estiver livre: uma empresa (sessão) nova numa
+  instalação de um tenant só sai no ciclo seguinte.
+- **Vez**: vai primeiro a organização com menos em andamento, depois a
+  atendida há mais tempo; a vaga liberada não volta para quem a liberou. Dentro
+  da organização, item novo vem antes de retentativa, a sessão com menos em
+  andamento vai primeiro, e uma sessão cheia nunca esconde as outras.
+
+Para envios e webhooks, "em andamento" é lido do banco (`sending` /
+`delivering` com claim válido) e o claim roda sob trava consultiva, então os
+tetos valem entre réplicas; um claim que não consegue a trava em 2 s pula o
+ciclo em vez de esperar atrás de uma transação parada. Uma organização nova com um item é atendida no
+ciclo seguinte enquanto houver vaga reservada livre. O limite aritmético: com
+os padrões, cerca de 14 organizações coordenadas (4 enchendo sua parte das
+vagas gerais e 10 tomando uma vaga reservada cada) ocupam as 50 vagas de envio
+de um nó; a organização nova pega então a primeira vaga que liberar, à frente
+de todas as já atendidas, e a espera fica limitada pelo prazo dos itens em
+andamento (`MEDIA_FETCH_TIMEOUT_MS`, `WEBHOOK_TIMEOUT_MS`).
+
+| Variável | Padrão | O que limita |
+| --- | --- | --- |
+| `OUTBOX_MAX_CONCURRENT` | 50 | Vagas de envio no nó |
+| `OUTBOX_ORG_SHARE` | 0.2 | Fração dessas vagas que uma organização pode ocupar, somando réplicas (10 de 50) |
+| `OUTBOX_RESERVE_SHARE` | 0.2 | Fração reservada a organizações sem nada em andamento (10 de 50) |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios de uma sessão em andamento, somando réplicas |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio; ocupa uma vaga, por isso é curto |
+| `WEBHOOK_BATCH_SIZE` | 20 | Vagas de entrega de webhook no nó |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | As mesmas regras para webhooks (4 de 20 cada). Instalação de um tenant só pode usar `WEBHOOK_ORG_SHARE=1` |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
+| `INTEGRATION_MAX_INFLIGHT` | 32 | Chamadas às integrações (Chatwoot, Typebot, HTTP) ao mesmo tempo no nó |
+| `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | O mesmo, por organização |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Fração das vezes nas integrações reservada a organizações sem nada em andamento |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Chamadas esperando a vez. Com a fila cheia, uma organização abaixo da sua parte justa ainda entra e sai a chamada mais nova da organização que mais ocupa; encaminhamento descartado vai para o log (`integrations busy`) — a mensagem em si continua gravada e anunciada |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração; limita o `timeoutMs` do conector HTTP. Uma nova tentativa espera o backoff sem ocupar vez |
 
 ## O que monitorar
 

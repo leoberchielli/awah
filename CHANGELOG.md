@@ -238,6 +238,57 @@ v1.0, once the whole thing has been exercised against real traffic at scale.
 - Configurable request body cap, 1 MiB by default.
 - Boot warning when `METRICS_TOKEN` is not set.
 
+### Security (audit of December 2026)
+
+Fixes from an external audit and its retest; details in each commit and in
+[SECURITY.md](SECURITY.md). **Upgrading needs a stop of every replica before
+migrations 0009–0013 and a maintenance window on large `messages` tables; see
+[docs/production.md](docs/production.md#updating).**
+
+- Outbound URLs: private destinations only through `PRIVATE_TARGET_ALLOWLIST`
+  (exact host:port); `ALLOW_PRIVATE_INTEGRATION_TARGETS` refused in
+  production; every request pinned to the checked IP on its own socket,
+  redirects re-checked; `media.url` never private; IPv6/IPv4-mapped spellings
+  judged by bytes.
+- Sessions reachable only by their org; key `sessionScope` enforced centrally.
+- Inbound message identity is chat + sender + id (phone and LID copies merged
+  through server-attested addressing); announcements claimed atomically;
+  offline-queue deliveries announced with `offline: true`.
+- Retention keeps erased content erased and reaches outbox and webhook copies.
+- Cluster bus and cached QR sealed with HMAC; replay refused cluster-wide;
+  lease steps down before it can expire even when Redis does not answer.
+- Outbox claim token; per-session idempotency; rate limit by verified key or IP.
+- Owners changed only by owners, atomically; existing accounts are not attached
+  by email.
+- Demo guard by matched route; published secrets compared by bytes;
+  `METRICS_TOKEN` required in production; webhook secrets sealed at rest.
+- `docker-compose.yml` publishes no database port, requires secrets from `.env`
+  and defaults to production.
+- CI: actions pinned by SHA, read-only token, Dependabot cooldown, Semgrep clean.
+- Hostile destinations: an invalid status, an upgrade or silence is an ordinary
+  error; bodies are read by one capped reader in 64 KiB blocks; an abandoned
+  answer gives its socket back.
+- Send slots, webhook delivery slots and integration turns follow the same
+  rules: a fixed share per organization, a reserve for organizations with
+  nothing in flight, and the organization served longest ago first; for sends
+  and webhooks the counts come from the database, across replicas (migration
+  0013). Dispatchers no longer wait for a whole batch and refill a freed slot
+  at once. New variables: `OUTBOX_ORG_SHARE`, `OUTBOX_RESERVE_SHARE`,
+  `OUTBOX_MAX_INFLIGHT_PER_SESSION`, `WEBHOOK_ORG_SHARE`,
+  `WEBHOOK_RESERVE_SHARE`, `WEBHOOK_MAX_PER_ORG`, `INTEGRATION_MAX_INFLIGHT`,
+  `INTEGRATION_MAX_INFLIGHT_PER_ORG`, `INTEGRATION_RESERVE_SHARE`,
+  `INTEGRATION_QUEUE_MAX`, `INTEGRATION_QUEUE_MAX_PER_ORG`,
+  `INTEGRATION_TIMEOUT_MS`; see docs/production.md, "Limits per tenant".
+- `media.url` downloads have their own 15 s deadline
+  (`MEDIA_FETCH_TIMEOUT_MS`); `x-awah-bypass-risk` needs the admin role and is
+  logged; a webhook delivery left `delivering` by a node that died goes back
+  to the queue.
+- Production dependencies with published advisories updated (`pnpm audit
+  --prod` clean): fastify 5.12.9, @fastify/static 11, react-router 7.18.7,
+  drizzle-orm 0.45.4, sharp 0.35.6, and overrides for shell-quote, fast-uri,
+  ws and protobufjs. `TRUST_PROXY` no longer accepts a hop count (fastify
+  5.12 stopped honouring it): give the proxy's address or CIDR.
+
 ### Fixed
 
 **An instance that could never be initialized.**

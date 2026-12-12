@@ -1,3 +1,9 @@
+import {
+  MAX_ANSWER_BYTES,
+  type OutboundOptions,
+  readBodyCapped,
+  safeFetch,
+} from '../../lib/net-guard'
 import type { ChatwootConfig } from '../config'
 
 export class ChatwootError extends Error {
@@ -46,15 +52,13 @@ interface ContactResponse {
  * would go against the project's bet on staying light.
  */
 export class ChatwootClient {
-  private readonly fetchImpl: typeof fetch
   private readonly timeoutMs: number
 
   constructor(
     private readonly config: ChatwootConfig,
-    options?: { fetch?: typeof fetch; timeoutMs?: number },
+    private readonly options: OutboundOptions & { timeoutMs?: number } = {},
   ) {
-    this.fetchImpl = options?.fetch ?? fetch
-    this.timeoutMs = options?.timeoutMs ?? 15_000
+    this.timeoutMs = options.timeoutMs ?? 15_000
   }
 
   private request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -67,25 +71,36 @@ export class ChatwootClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const response = await this.fetchImpl(`${this.config.baseUrl}${path}`, {
-        ...init,
-        signal: controller.signal,
-        headers: {
-          api_access_token: this.config.apiAccessToken,
-          'content-type': 'application/json',
-          ...init?.headers,
+      const response = await safeFetch(
+        `${this.config.baseUrl}${path}`,
+        {
+          ...init,
+          signal: controller.signal,
+          headers: {
+            api_access_token: this.config.apiAccessToken,
+            'content-type': 'application/json',
+            ...init?.headers,
+          },
         },
-      })
+        {
+          fetchImpl: this.options.fetch,
+          allowPrivate: this.options.allowPrivate,
+          allowlist: this.options.allowlist,
+          maxBytes: MAX_ANSWER_BYTES,
+          resolve: this.options.resolve,
+          field: 'Chatwoot address',
+        },
+      )
 
-      const text = await response.text()
+      const text = (await readBodyCapped(response, MAX_ANSWER_BYTES)).toString('utf8')
       const body = text ? safeJson(text) : null
 
       if (!response.ok) {
-        const detail =
-          (body as { message?: string; error?: string })?.message ??
-          (body as { error?: string })?.error ??
-          text.slice(0, 200)
-        throw new ChatwootError(response.status, `Chatwoot responded ${response.status}: ${detail}`)
+        /*
+         * Status only. The body of the other side's answer may be an internal
+         * page, and this message ends up in lastError, which viewers read.
+         */
+        throw new ChatwootError(response.status, `Chatwoot responded ${response.status}.`)
       }
 
       return body as T

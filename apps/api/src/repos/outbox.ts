@@ -1,4 +1,4 @@
-import { and, desc, eq, type MessageType, type OutboxStatus, schema } from '@awah/db'
+import { and, desc, eq, inArray, type MessageType, type OutboxStatus, schema, sql } from '@awah/db'
 import { TenantRepository } from './base'
 
 export interface OutboxRow {
@@ -37,9 +37,27 @@ const COLUMNS = {
 
 export class OutboxRepository extends TenantRepository {
   /**
+   * `sessionScope` of the caller, when it has one: lookups and listings never
+   * return a send of a session outside it.
+   */
+  constructor(
+    db: ConstructorParameters<typeof TenantRepository>[0],
+    orgId: string,
+    private readonly sessionScope: string[] | null = null,
+  ) {
+    super(db, orgId)
+  }
+
+  private inScope() {
+    if (!this.sessionScope) return undefined
+    if (this.sessionScope.length === 0) return sql`false`
+    return inArray(schema.outboxMessages.sessionId, this.sessionScope)
+  }
+
+  /**
    * Queues a send.
    *
-   * The `onConflictDoNothing` on `(org_id, client_message_id)` is the
+   * The `onConflictDoNothing` on `(org_id, session_id, client_message_id)` is the
    * idempotency of §4.2: a client that resends after a network timeout does not
    * produce two sends. When nothing is inserted we return the existing row —
    * the response is the same both times, which is the behavior that makes the
@@ -65,18 +83,22 @@ export class OutboxRepository extends TenantRepository {
         ...(input.maxAttempts ? { maxAttempts: input.maxAttempts } : {}),
       })
       .onConflictDoNothing({
-        target: [schema.outboxMessages.orgId, schema.outboxMessages.clientMessageId],
+        target: [
+          schema.outboxMessages.orgId,
+          schema.outboxMessages.sessionId,
+          schema.outboxMessages.clientMessageId,
+        ],
       })
       .returning(COLUMNS)
 
     if (inserted) return { row: inserted, created: true }
 
-    const existing = await this.findByClientId(input.clientMessageId)
+    const existing = await this.findByClientId(input.clientMessageId, input.sessionId)
     if (!existing) throw new Error('idempotency conflict with no matching row')
     return { row: existing, created: false }
   }
 
-  async findByClientId(clientMessageId: string): Promise<OutboxRow | null> {
+  async findByClientId(clientMessageId: string, sessionId?: string): Promise<OutboxRow | null> {
     const [row] = await this.db
       .select(COLUMNS)
       .from(schema.outboxMessages)
@@ -84,6 +106,8 @@ export class OutboxRepository extends TenantRepository {
         and(
           eq(schema.outboxMessages.orgId, this.orgId),
           eq(schema.outboxMessages.clientMessageId, clientMessageId),
+          sessionId ? eq(schema.outboxMessages.sessionId, sessionId) : undefined,
+          this.inScope(),
         ),
       )
       .limit(1)
@@ -95,7 +119,13 @@ export class OutboxRepository extends TenantRepository {
     const [row] = await this.db
       .select(COLUMNS)
       .from(schema.outboxMessages)
-      .where(and(eq(schema.outboxMessages.orgId, this.orgId), eq(schema.outboxMessages.id, id)))
+      .where(
+        and(
+          eq(schema.outboxMessages.orgId, this.orgId),
+          eq(schema.outboxMessages.id, id),
+          this.inScope(),
+        ),
+      )
       .limit(1)
 
     return row ?? null
@@ -107,6 +137,8 @@ export class OutboxRepository extends TenantRepository {
     limit?: number
   }): Promise<OutboxRow[]> {
     const conditions = [eq(schema.outboxMessages.orgId, this.orgId)]
+    const scope = this.inScope()
+    if (scope) conditions.push(scope)
     if (filter?.sessionId) {
       conditions.push(eq(schema.outboxMessages.sessionId, filter.sessionId))
     }
@@ -138,6 +170,9 @@ export class OutboxRepository extends TenantRepository {
           eq(schema.outboxMessages.orgId, this.orgId),
           eq(schema.outboxMessages.id, id),
           eq(schema.outboxMessages.status, 'dead'),
+          this.inScope(),
+          // Retention already erased what it would send.
+          sql`NOT (${schema.outboxMessages.payload} ? 'redacted')`,
         ),
       )
       .returning({ id: schema.outboxMessages.id })

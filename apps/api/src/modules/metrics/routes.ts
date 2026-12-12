@@ -1,9 +1,10 @@
-import { sql } from '@awah/db'
+import { type SQL, sql } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
-import { requireAuth } from '../../auth/plugin'
-import { unauthorized } from '../../lib/errors'
+import { type AuthContext, requireAuth } from '../../auth/plugin'
+import { safeEqual } from '../../lib/crypto'
+import { badRequest, unauthorized } from '../../lib/errors'
 import { MetricsRepository } from '../../repos/metrics'
 
 const seriesSchema = z.object({
@@ -15,6 +16,36 @@ const windowLabel = z.object({
   hours: z.coerce.number().int().min(1).max(720).default(24),
   sessionId: z.string().uuid().optional(),
 })
+
+/**
+ * The session a KPI is computed for. Null means the whole org, which a key
+ * limited to some sessions never gets: with one session in its scope that is
+ * the one, with more it has to say which (the auth preHandler already refused
+ * a `sessionId` outside the scope).
+ */
+function kpiSession(auth: AuthContext, requested: string | undefined): string | null {
+  if (requested) return requested
+  if (!auth.sessionScope) return null
+  if (auth.sessionScope.length === 1) return auth.sessionScope[0] ?? null
+  throw badRequest('A key limited to some sessions has to pass sessionId.')
+}
+
+/** For the per-session listing: the chosen session, or the key's scope, or everything. */
+function kpiSessionsWithin(auth: AuthContext, requested: string | undefined) {
+  const ids = requested ? [requested] : auth.sessionScope
+  return (column: SQL) => {
+    if (!ids) return sql``
+    if (ids.length === 0) return sql` AND false`
+    return sql` AND ${column} IN (${sql.join(
+      ids.map((id) => sql`${id}::uuid`),
+      sql`, `,
+    )})`
+  }
+}
+
+/** `AND <column> = <session>` when a session was chosen, nothing otherwise. */
+const onlySession = (column: SQL, sessionId: string | null) =>
+  sessionId ? sql` AND ${column} = ${sessionId}::uuid` : sql``
 
 export async function metricsRoutes(app: FastifyInstance) {
   const route = app.withTypeProvider<ZodTypeProvider>()
@@ -36,7 +67,7 @@ export async function metricsRoutes(app: FastifyInstance) {
         tags: ['system'],
         summary: 'Metrics in Prometheus format',
         description:
-          'Protected by METRICS_TOKEN when set. Without the token configured, it answers any request — acceptable on a closed network, risky anywhere else.',
+          'Protected by METRICS_TOKEN, which production requires. Without the token (development only), it answers any request.',
         hide: true,
       },
     },
@@ -45,7 +76,9 @@ export async function metricsRoutes(app: FastifyInstance) {
       if (expected) {
         const header = request.headers.authorization
         const received = header?.startsWith('Bearer ') ? header.slice(7) : null
-        if (received !== expected) throw unauthorized('Invalid metrics token.')
+        if (!received || !safeEqual(received, expected)) {
+          throw unauthorized('Invalid metrics token.')
+        }
       }
 
       await app.metrics.collect(app.db, app.sessions.activeSessionIds().length)
@@ -90,6 +123,7 @@ export async function metricsRoutes(app: FastifyInstance) {
     async (request) => {
       const auth = requireAuth(request)
       const hours = request.query.hours
+      const only = kpiSessionsWithin(auth, request.query.sessionId)
 
       const result = await app.db.execute(sql`
         WITH eventos AS (
@@ -97,6 +131,7 @@ export async function metricsRoutes(app: FastifyInstance) {
           FROM session_events e
           WHERE e.org_id = ${auth.orgId}::uuid
             AND e.created_at >= now() - (${hours} || ' hours')::interval
+            ${only(sql`e.session_id`)}
         ),
         contagem AS (
           SELECT session_id,
@@ -122,6 +157,7 @@ export async function metricsRoutes(app: FastifyInstance) {
         LEFT JOIN contagem c ON c.session_id = s.id
         LEFT JOIN ultima_queda u ON u.session_id = s.id
         WHERE s.org_id = ${auth.orgId}::uuid
+          ${only(sql`s.id`)}
         ORDER BY coalesce(c.quedas, 0) DESC, s.name
       `)
 
@@ -183,7 +219,7 @@ export async function metricsRoutes(app: FastifyInstance) {
       const auth = requireAuth(request)
       const repo = new MetricsRepository(app.db, auth.orgId)
       const since = cutoff(request.query.hours)
-      const scope = request.query.sessionId ?? null
+      const scope = kpiSession(auth, request.query.sessionId)
 
       const totals = await repo.totals(
         [
@@ -221,6 +257,7 @@ export async function metricsRoutes(app: FastifyInstance) {
       const queue = await app.db.execute(sql`
         SELECT status, count(*)::int AS total FROM outbox_messages
         WHERE org_id = ${auth.orgId}::uuid AND status IN ('queued', 'sending', 'dead')
+          ${onlySession(sql`session_id`, scope)}
         GROUP BY status
       `)
       const byStatus: Record<string, number> = { queued: 0, sending: 0, dead: 0 }
@@ -288,7 +325,7 @@ export async function metricsRoutes(app: FastifyInstance) {
       const auth = requireAuth(request)
       const repo = new MetricsRepository(app.db, auth.orgId)
       const since = cutoff(request.query.hours)
-      const scope = request.query.sessionId ?? null
+      const scope = kpiSession(auth, request.query.sessionId)
 
       const totals = await repo.totals(
         ['risk.allowed', 'risk.delayed', 'risk.throttled', 'risk.held', 'contacts.new'],
@@ -355,6 +392,7 @@ export async function metricsRoutes(app: FastifyInstance) {
       const repo = new MetricsRepository(app.db, auth.orgId)
       const hours = request.query.hours
       const since = cutoff(hours)
+      const scope = kpiSession(auth, request.query.sessionId)
 
       const response = await app.db.execute(sql`
         WITH conversas AS (
@@ -366,6 +404,7 @@ export async function metricsRoutes(app: FastifyInstance) {
           FROM messages
           WHERE org_id = ${auth.orgId}::uuid
             AND occurred_at >= now() - (${hours} || ' hours')::interval
+            ${onlySession(sql`session_id`, scope)}
           GROUP BY chat_id
         ),
         primeira_resposta AS (
@@ -382,6 +421,8 @@ export async function metricsRoutes(app: FastifyInstance) {
           WHERE m.org_id = ${auth.orgId}::uuid
             AND m.direction = 'inbound'
             AND m.occurred_at >= now() - (${hours} || ' hours')::interval
+            ${onlySession(sql`m.session_id`, scope)}
+            ${onlySession(sql`saida.session_id`, scope)}
           GROUP BY m.chat_id
         )
         SELECT
@@ -401,6 +442,7 @@ export async function metricsRoutes(app: FastifyInstance) {
         FROM messages
         WHERE org_id = ${auth.orgId}::uuid
           AND occurred_at >= now() - (${hours} || ' hours')::interval
+          ${onlySession(sql`session_id`, scope)}
         GROUP BY chat_id ORDER BY total DESC LIMIT 10
       `)
 
@@ -409,6 +451,7 @@ export async function metricsRoutes(app: FastifyInstance) {
         FROM messages
         WHERE org_id = ${auth.orgId}::uuid
           AND occurred_at >= now() - (${hours} || ' hours')::interval
+          ${onlySession(sql`session_id`, scope)}
         GROUP BY type ORDER BY total DESC
       `)
 
@@ -416,7 +459,7 @@ export async function metricsRoutes(app: FastifyInstance) {
         volume: await repo.series({
           metrics: ['messages.inbound', 'messages.outbound'],
           since,
-          sessionId: request.query.sessionId ?? null,
+          sessionId: scope,
         }),
         activeChats: Number(r.conversas_ativas ?? 0),
         responseRate: withInput > 0 ? Number((respondidas / withInput).toFixed(4)) : 0,

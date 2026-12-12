@@ -1,5 +1,12 @@
 import { badRequest } from '../../lib/errors'
-import type { EngineAdapter, EngineCapabilities, EngineEventHandler, SendResult } from '../types'
+import type {
+  EngineAdapter,
+  EngineCapabilities,
+  EngineEventHandler,
+  OutboundContent,
+  OutboundMedia,
+  SendResult,
+} from '../types'
 import type { CloudApiCredentials } from './credentials'
 
 /**
@@ -20,6 +27,10 @@ const CAPABILITIES: EngineCapabilities = {
   reactions: true,
   editMessage: false,
   freeformMessaging: false,
+  mediaSend: true,
+  // Inbound media arrives through Meta's webhook with its own download flow.
+  mediaReceive: false,
+  history: false,
 }
 
 export interface CloudApiAdapterDeps {
@@ -148,12 +159,19 @@ export class CloudApiAdapter implements EngineAdapter {
   }
 
   async sendText(chatId: string, text: string): Promise<SendResult> {
+    return this.send(chatId, { kind: 'text', text })
+  }
+
+  async send(chatId: string, content: OutboundContent): Promise<SendResult> {
     if (!this.ready) {
       throw badRequest('The session is not connected. Check the Cloud API credentials.')
     }
 
     // Meta expects digits only, without the unofficial protocol's JID suffix.
     const recipient = chatId.replace(/@.*$/, '').replace(/\D/g, '')
+    const message = await this.toGraphMessage(content)
+    const context =
+      'quoted' in content && content.quoted ? { context: { message_id: content.quoted.id } } : {}
 
     const { ok, status, body } = await this.request(`${this.baseUrl}/messages`, {
       method: 'POST',
@@ -161,8 +179,8 @@ export class CloudApiAdapter implements EngineAdapter {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
         to: recipient,
-        type: 'text',
-        text: { preview_url: false, body: text },
+        ...context,
+        ...message,
       }),
     })
 
@@ -186,5 +204,80 @@ export class CloudApiAdapter implements EngineAdapter {
     if (!id) throw new Error('Meta did not return a message id.')
 
     return { engineMessageId: id, timestamp: new Date() }
+  }
+
+  /** The `type` + payload pair Meta expects for each kind of content. */
+  private async toGraphMessage(content: OutboundContent): Promise<Record<string, unknown>> {
+    switch (content.kind) {
+      case 'text':
+        return {
+          type: 'text',
+          text: { preview_url: content.linkPreview === true, body: content.text },
+        }
+      case 'reaction':
+        return {
+          type: 'reaction',
+          reaction: { message_id: content.target.id, emoji: content.emoji },
+        }
+      case 'location':
+        return {
+          type: 'location',
+          location: {
+            latitude: content.latitude,
+            longitude: content.longitude,
+            name: content.name,
+            address: content.address,
+          },
+        }
+      case 'image':
+      case 'video':
+      case 'document':
+      case 'sticker':
+      case 'audio': {
+        const id = await this.uploadMedia(content.media)
+        const caption = 'caption' in content && content.caption ? { caption: content.caption } : {}
+        const fileName =
+          content.kind === 'document' && content.media.fileName
+            ? { filename: content.media.fileName }
+            : {}
+        return { type: content.kind, [content.kind]: { id, ...caption, ...fileName } }
+      }
+      default:
+        throw badRequest(`The Cloud API engine does not support "${content.kind}" messages.`)
+    }
+  }
+
+  /** Uploads the bytes to Meta first: a send references media by id. */
+  private async uploadMedia(media: OutboundMedia): Promise<string> {
+    const form = new FormData()
+    form.append('messaging_product', 'whatsapp')
+    form.append('type', media.mimeType)
+    form.append(
+      'file',
+      new Blob([new Uint8Array(media.data)], { type: media.mimeType }),
+      media.fileName ?? 'file',
+    )
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs * 4)
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/media`, {
+        method: 'POST',
+        body: form,
+        signal: controller.signal,
+        headers: { authorization: `Bearer ${this.deps.credentials.accessToken}` },
+      })
+      const body = (await response.json().catch(() => null)) as
+        | ({ id?: string } & GraphError)
+        | null
+      if (!response.ok || !body?.id) {
+        throw new Error(
+          body?.error?.message ?? `Meta rejected the media upload (HTTP ${response.status}).`,
+        )
+      }
+      return body.id
+    } finally {
+      clearTimeout(timer)
+    }
   }
 }

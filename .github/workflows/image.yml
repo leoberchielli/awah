@@ -42,24 +42,24 @@ jobs:
       referencia: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Emulation, to build the arm64 variant on an x86 runner.
       #
       # Not a nicety: half the cheap VPS offerings today are ARM, and every Mac
       # with Apple Silicon runs Docker on arm64. Publishing amd64 only would put
       # those people under emulation, slow enough for pairing to time out.
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
           tags: |
@@ -73,7 +73,7 @@ jobs:
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -97,7 +97,7 @@ jobs:
       # failing a publish that already succeeded — by the time we reach here the
       # image is already in the registry.
       - if: ${{ !github.event.repository.private }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
@@ -123,9 +123,9 @@ jobs:
       METRICS_TOKEN: token-de-fumaca-do-ci
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -154,9 +154,18 @@ jobs:
             .["org.opencontainers.image.revision"] == $sha
           ' <<<"$labels" > /dev/null
 
-      # Exactly the command the README tells people to run, on the same file.
+      # Exactly what the README tells people to run, on the same file: the
+      # compose has no secrets of its own, so the .env is generated first.
       - name: Bring up the docker-compose.yml stack
-        run: docker compose up -d --wait --wait-timeout 300 api
+        run: |
+          set -euo pipefail
+          {
+            echo "ENCRYPTION_KEY=$(openssl rand -base64 32)"
+            echo "COOKIE_SECRET=$(openssl rand -base64 48)"
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
+            echo "REDIS_PASSWORD=$(openssl rand -hex 24)"
+          } > .env
+          docker compose up -d --wait --wait-timeout 300 api
 
       - name: Prove the API actually answers
         run: |

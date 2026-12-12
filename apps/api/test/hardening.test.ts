@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { requestIdFrom } from '../src/app'
 import { loadEnv } from '../src/env'
 
 const BASE = {
@@ -12,6 +13,7 @@ const BASE = {
 const OWN_SECRETS = {
   ENCRYPTION_KEY: Buffer.from('a'.repeat(32)).toString('base64'),
   COOKIE_SECRET: 'x'.repeat(48),
+  METRICS_TOKEN: 'm'.repeat(32),
 }
 
 /**
@@ -118,8 +120,12 @@ describe('proxy trust', () => {
     expect(loadEnv({ ...BASE, TRUST_PROXY: '' }).TRUST_PROXY).toBe(false)
   })
 
-  it('accepts a number of hops', () => {
-    expect(loadEnv({ ...BASE, TRUST_PROXY: '2' }).TRUST_PROXY).toBe(2)
+  /**
+   * Counting hops cannot tell the proxy from a direct client, which forges
+   * X-Forwarded-For with enough hops; fastify 5.12 stopped honouring it.
+   */
+  it('refuses a number of hops', () => {
+    expect(() => loadEnv({ ...BASE, TRUST_PROXY: '2' })).toThrow('hop count')
   })
 
   /** The safe form behind a proxy: trust only the addresses that are the proxy. */
@@ -153,5 +159,54 @@ describe('request body ceiling', () => {
 
   it('refuses an absurd ceiling', () => {
     expect(() => loadEnv({ ...BASE, BODY_LIMIT_BYTES: '999999999' })).toThrow(/BODY_LIMIT_BYTES/)
+  })
+})
+
+describe('published secrets in production', () => {
+  const production = { ...BASE, ...OWN_SECRETS, NODE_ENV: 'production' }
+
+  /** docker-compose.demo.yml publishes these on purpose; only a demo may run on them. */
+  it('refuses the demo secrets outside a demo', () => {
+    expect(() =>
+      loadEnv({ ...production, ENCRYPTION_KEY: 'YXdhaC1kZW1vLWtleS1wdWJsaWMtbm90LXNlY3JldCE=' }),
+    ).toThrow('ENCRYPTION_KEY')
+    expect(() =>
+      loadEnv({ ...production, COOKIE_SECRET: 'awah-demo-cookie-secret-published-on-purpose' }),
+    ).toThrow('COOKIE_SECRET')
+  })
+
+  /**
+   * Node decodes base64 leniently, and the published key minus its `=` or
+   * plus a newline was the same key under another string — which an exact
+   * string comparison let through.
+   */
+  it('refuses another spelling of a published key', () => {
+    for (const spelling of [
+      'YXdhaC1kZXYta2V5LW5vdC1mb3ItcHJvZHVjdGlvbiE',
+      'YXdhaC1kZXYta2V5LW5vdC1mb3ItcHJvZHVjdGlvbiE=\n',
+      'A'.repeat(43),
+    ]) {
+      expect(() => loadEnv({ ...production, ENCRYPTION_KEY: spelling }), spelling).toThrow()
+    }
+  })
+})
+
+describe('METRICS_TOKEN in production', () => {
+  /** Without it, /metrics hands per-session counters of every org to anyone who reaches it. */
+  it('is required', () => {
+    const { METRICS_TOKEN: _, ...withoutToken } = OWN_SECRETS
+    expect(() => loadEnv({ ...BASE, ...withoutToken, NODE_ENV: 'production' })).toThrow(
+      'METRICS_TOKEN is required',
+    )
+  })
+})
+
+describe('x-request-id', () => {
+  it('keeps a plain token from the proxy and replaces anything else', () => {
+    expect(requestIdFrom('abc-123:edge.1')).toBe('abc-123:edge.1')
+    for (const forged of ['a'.repeat(129), 'x\nlevel=50 msg=forged', 'a b', '', undefined]) {
+      expect(requestIdFrom(forged)).toMatch(/^[0-9a-f-]{36}$/)
+    }
+    expect(requestIdFrom(['a', 'b'])).toMatch(/^[0-9a-f-]{36}$/)
   })
 })

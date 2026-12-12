@@ -1,4 +1,14 @@
-import { boolean, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
+import {
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uuid,
+} from 'drizzle-orm/pg-core'
 import { webhookDeliveryStatus } from './enums'
 import { orgs } from './tenancy'
 
@@ -50,6 +60,12 @@ export const webhookDeliveries = pgTable(
     attempts: integer('attempts').notNull().default(0),
     maxAttempts: integer('max_attempts').notNull().default(8),
     availableAt: timestamp('available_at', { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * When the attempt now in flight was claimed. A row 'delivering' with a
+     * recent claim counts against its organization's share on every replica;
+     * one with an old claim came from a node that died and goes back to the queue.
+     */
+    claimedAt: timestamp('claimed_at', { withTimezone: true }),
 
     responseStatus: integer('response_status'),
     responseBody: text('response_body'),
@@ -62,4 +78,22 @@ export const webhookDeliveries = pgTable(
     index('webhook_deliveries_dispatch_idx').on(t.status, t.availableAt),
     index('webhook_deliveries_webhook_idx').on(t.webhookId, t.createdAt),
   ],
+)
+
+/**
+ * When each organization was last served, per queue (`outbox`, `webhooks`).
+ *
+ * The claim serves the organization that has waited longest first. Kept in
+ * the database, not in memory, so the order holds across replicas.
+ */
+export const fairTurns = pgTable(
+  'fair_turns',
+  {
+    queue: text('queue').notNull(),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => orgs.id, { onDelete: 'cascade' }),
+    servedAt: timestamp('served_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.queue, t.orgId] })],
 )

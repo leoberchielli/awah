@@ -1,10 +1,19 @@
+import { eq, schema } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import fp from 'fastify-plugin'
 import { DEMO_WEBHOOK_PATH } from '../demo/seed'
 import type { Env } from '../env'
 import { IntegrationDispatcher } from '../integrations/dispatcher'
+import { targetPolicy } from '../lib/net-guard'
+import { bodyOf, mediaFetchPolicy, readStoredContent } from '../messaging/content'
 import { OutboxDispatcher } from '../messaging/dispatcher'
-import { purgeExpiredContent, recordMessage, recordStatus } from '../messaging/persistence'
+import { inboundColumns, messageReceivedPayload } from '../messaging/inbound'
+import {
+  announceOnce,
+  purgeExpiredContent,
+  recordMessage,
+  recordStatus,
+} from '../messaging/persistence'
 import { RetentionResolver } from '../messaging/retention'
 import { RiskRepository } from '../repos/risk'
 import { BudgetTracker } from '../risk/budget'
@@ -31,6 +40,7 @@ declare module 'fastify' {
 export const workersPlugin = fp(
   async (app: FastifyInstance) => {
     const retention = new RetentionResolver(app.db)
+    const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
     app.decorate('retention', retention)
 
     const risk = new RiskEngine({
@@ -42,11 +52,26 @@ export const workersPlugin = fp(
 
     const integrations = new IntegrationDispatcher({
       db: app.db,
-      encryptionKey: Buffer.from(app.env.ENCRYPTION_KEY, 'base64'),
+      encryptionKey,
       logger: app.log,
       maxAttempts: app.env.OUTBOX_MAX_ATTEMPTS,
+      targets: targetPolicy(app.env),
+      limits: {
+        maxInFlight: app.env.INTEGRATION_MAX_INFLIGHT,
+        maxInFlightPerOrg: app.env.INTEGRATION_MAX_INFLIGHT_PER_ORG,
+        maxQueued: app.env.INTEGRATION_QUEUE_MAX,
+        maxQueuedPerOrg: app.env.INTEGRATION_QUEUE_MAX_PER_ORG,
+        callTimeoutMs: app.env.INTEGRATION_TIMEOUT_MS,
+        reserveShare: app.env.INTEGRATION_RESERVE_SHARE,
+      },
     })
     app.decorate('integrations', integrations)
+
+    if (app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS) {
+      app.log.warn(
+        'ALLOW_PRIVATE_INTEGRATION_TARGETS is on: webhooks and integrations may reach any private address. Development only — production refuses it; use PRIVATE_TARGET_ALLOWLIST.',
+      )
+    }
 
     if (!app.env.RISK_ENGINE_ENABLED) {
       app.log.warn(
@@ -62,7 +87,7 @@ export const workersPlugin = fp(
      */
     app.sessions.onMessageEvent(async (context, event) => {
       if (event.type === 'message.received') {
-        await recordMessage(app.db, retention, {
+        const recorded = await recordMessage(app.db, retention, {
           orgId: context.orgId,
           sessionId: context.sessionId,
           chatId: event.chatId,
@@ -72,21 +97,63 @@ export const workersPlugin = fp(
           body: event.body,
           fromJid: event.fromJid,
           toJid: event.fromMe ? event.chatId : null,
+          chatIdAlt: event.chatIdAlt,
+          fromJidAlt: event.fromJidAlt,
+          fromPhone: event.fromPhone,
+          pushName: event.pushName,
+          quotedEngineMessageId: event.quotedMessageId,
+          media: event.media,
+          encryptionKey,
+          fromHistory: event.history,
           status: event.fromMe ? 'sent' : 'delivered',
           occurredAt: event.occurredAt,
         })
 
         // An echo of a message sent from another device on the same number is
         // not a "received message" to whoever is integrating.
-        if (event.fromMe) return
+        if (event.fromMe || !recorded) return
+
+        /*
+         * History is stored, not announced: it is found and redelivered on
+         * purpose (POST /v1/sessions/:id/messages/redeliver). And a message
+         * already announced is not announced again when WhatsApp repeats it.
+         */
+        if (event.history || recorded.announcedAt) return
+
+        /*
+         * The claim and the webhook go together: two copies of one event
+         * arriving at once both passed the check above, and only the one that
+         * wins the claim goes on.
+         */
+        const announced = await announceOnce(app.db, recorded.id, async (tx) => {
+          const [row] = await tx
+            .select(inboundColumns)
+            .from(schema.messages)
+            .where(eq(schema.messages.id, recorded.id))
+            .limit(1)
+          if (!row) return
+          await emitWebhook(tx, {
+            orgId: context.orgId,
+            sessionId: context.sessionId,
+            event: 'message.received',
+            data: {
+              ...messageReceivedPayload(row),
+              /*
+               * Delivered from WhatsApp's offline queue on reconnect: a late
+               * delivery, not history, so it is announced — flagged, so
+               * whoever integrates can tell it is not happening right now.
+               */
+              ...(event.offline ? { offline: true } : {}),
+            },
+          })
+        })
+        if (!announced) return
 
         app.metrics.messagesReceived.inc({ session: context.sessionId })
 
         /**
-         * External tools come after persistence and before the webhook.
-         *
-         * After persistence because the message has to be saved even if Chatwoot
-         * is down; the dispatcher swallows its own failures precisely so that one
+         * External tools after the claim, so a duplicate copy does not reach
+         * them twice either. The dispatcher swallows its own failures, so one
          * of them cannot bring down the rest of the handling.
          */
         await app.integrations.onReceive({
@@ -98,27 +165,13 @@ export const workersPlugin = fp(
           fromJid: event.fromJid,
           occurredAt: event.occurredAt,
         })
-
-        await emitWebhook(app.db, {
-          orgId: context.orgId,
-          sessionId: context.sessionId,
-          event: 'message.received',
-          data: {
-            sessionId: context.sessionId,
-            messageId: event.engineMessageId,
-            chatId: event.chatId,
-            from: event.fromJid,
-            type: event.messageType,
-            body: event.body,
-            timestamp: event.occurredAt.toISOString(),
-          },
-        })
         return
       }
 
       const advanced = await recordStatus(app.db, {
         orgId: context.orgId,
         sessionId: context.sessionId,
+        chatId: event.chatId,
         engineMessageId: event.engineMessageId,
         status: event.status,
         occurredAt: event.occurredAt,
@@ -175,7 +228,11 @@ export const workersPlugin = fp(
       intervalMs: app.env.OUTBOX_POLL_MS,
       batchSize: app.env.OUTBOX_BATCH_SIZE,
       maxConcurrent: app.env.OUTBOX_MAX_CONCURRENT,
+      orgShare: app.env.OUTBOX_ORG_SHARE,
+      reserveShare: app.env.OUTBOX_RESERVE_SHARE,
+      maxPerSession: app.env.OUTBOX_MAX_INFLIGHT_PER_SESSION,
       stuckAfterMs: app.env.OUTBOX_STUCK_AFTER_MS,
+      media: mediaFetchPolicy(app.env),
 
       /**
        * Every decision becomes a row in `risk_events`, including the ones that
@@ -211,7 +268,10 @@ export const workersPlugin = fp(
           engineMessageId,
           direction: 'outbound',
           type: job.type,
-          body: typeof job.payload.text === 'string' ? job.payload.text : null,
+          body: (() => {
+            const content = readStoredContent(job.payload)
+            return content ? bodyOf(content) : null
+          })(),
           toJid: job.chatId,
           outboxId: job.id,
           status: 'sent',
@@ -254,12 +314,15 @@ export const workersPlugin = fp(
 
     const webhooks = new WebhookDispatcher({
       db: app.db,
+      encryptionKey,
       logger: app.log,
       intervalMs: app.env.WEBHOOK_POLL_MS,
       batchSize: app.env.WEBHOOK_BATCH_SIZE,
       requestTimeoutMs: app.env.WEBHOOK_TIMEOUT_MS,
       maxAttempts: app.env.WEBHOOK_MAX_ATTEMPTS,
-      allowPrivateTargets: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
+      orgShare: app.env.WEBHOOK_ORG_SHARE,
+      reserveShare: app.env.WEBHOOK_RESERVE_SHARE,
+      targets: targetPolicy(app.env),
       allowTargets: app.env.DEMO_MODE ? [demoSinkUrl(app.env)] : [],
       observeDelivery: (outcome, seconds) => {
         app.metrics.webhookDeliveries.inc({ outcome })

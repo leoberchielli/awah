@@ -10,25 +10,39 @@ name: awah
 #
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 #
-# The defaults are for local development only. In production set everything
-# through .env — the keys below are public and live in this repository.
+# The secrets have no defaults: compose stops until .env provides them, and the
+# API runs in production mode unless told otherwise. Postgres and Redis are not
+# published on the host — the development override publishes them on
+# 127.0.0.1 only. Generate the .env once:
+#
+#   cat > .env <<EOF
+#   ENCRYPTION_KEY=$(openssl rand -base64 32)
+#   COOKIE_SECRET=$(openssl rand -base64 48)
+#   POSTGRES_PASSWORD=$(openssl rand -hex 24)
+#   REDIS_PASSWORD=$(openssl rand -hex 24)
+#   METRICS_TOKEN=$(openssl rand -hex 24)
+#   EOF
 
 # One place for the image. AWAH_IMAGE points at another registry or another tag
 # without editing the three occurrences.
 x-image: &image ${AWAH_IMAGE:-ghcr.io/leoberchielli/awah:latest}
 x-api-env: &api-env
-  NODE_ENV: ${NODE_ENV:-development}
+  NODE_ENV: ${NODE_ENV:-production}
   PORT: "2900"
   LOG_LEVEL: ${LOG_LEVEL:-info}
-  DATABASE_URL: postgres://awah:awah@postgres:5432/awah
-  REDIS_URL: redis://redis:6379
-  ENCRYPTION_KEY: ${ENCRYPTION_KEY:-YXdhaC1kZXYta2V5LW5vdC1mb3ItcHJvZHVjdGlvbiE=}
-  COOKIE_SECRET: ${COOKIE_SECRET:-awah-dev-cookie-secret-change-before-production}
+  # Hex passwords: they go inside a URL, where + / = would need escaping.
+  DATABASE_URL: postgres://awah:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (openssl rand -hex 24)}@postgres:5432/awah
+  REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (openssl rand -hex 24)}@redis:6379
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env (openssl rand -base64 32)}
+  COOKIE_SECRET: ${COOKIE_SECRET:?set COOKIE_SECRET in .env (openssl rand -base64 48)}
   ALLOW_OPEN_REGISTRATION: ${ALLOW_OPEN_REGISTRATION:-true}
   # Empty in development; required once the instance becomes reachable.
   PUBLIC_URL: ${PUBLIC_URL:-}
   TRUST_PROXY: ${TRUST_PROXY:-false}
+  # Required in production: /metrics answers nothing without it.
   METRICS_TOKEN: ${METRICS_TOKEN:-}
+  # Internal receivers webhooks and integrations may reach, as exact host:port.
+  PRIVATE_TARGET_ALLOWLIST: ${PRIVATE_TARGET_ALLOWLIST:-}
   ENGINE_LOG_LEVEL: ${ENGINE_LOG_LEVEL:-silent}
   # How deep the webhook retry ladder goes. Eight attempts with exponential
   # backoff spans hours, which is right for a receiver that is down for the
@@ -47,10 +61,10 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: awah
-      POSTGRES_PASSWORD: awah
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (openssl rand -hex 24)}
       POSTGRES_DB: awah
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+    # No ports: only the API talks to it. Docker publishing goes around the
+    # host firewall, and this used to be 0.0.0.0:5432 with a fixed password.
     volumes:
       - awah-postgres:/var/lib/postgresql/data
     healthcheck:
@@ -61,13 +75,16 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (openssl rand -hex 24)}
+    # The password is read from the environment by the shell, so it never sits
+    # in the container's command line.
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    # No ports: the replicas reach it on the compose network.
     volumes:
       - awah-redis:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 12

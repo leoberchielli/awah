@@ -35,11 +35,30 @@ TRUST_PROXY=10.0.0.0/8,172.16.0.0/12
 
 `TRUST_PROXY=true` works, but it trusts `X-Forwarded-For` coming from anywhere.
 If someone reaches the application port without going through the proxy, they
-pick their own IP on every request and never hit the rate limit.
+pick their own IP on every request and never hit the rate limit. A hop count
+(`TRUST_PROXY=2`) is refused at boot: it cannot tell the proxy from a direct
+client, and fastify no longer honours it.
 
-**Postgres and Redis off the internet.** `docker-compose.yml` publishes both
-ports to make development easier. In production, remove the `ports` blocks from
-both services.
+**Postgres and Redis off the internet.** `docker-compose.yml` publishes neither,
+and both require a password from `.env` (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`).
+Only the development override publishes them, on 127.0.0.1. An instance created
+before this used the fixed password `awah`: Postgres keeps the password it was
+initialized with, so either set `POSTGRES_PASSWORD=awah` for that volume or
+change it with `ALTER USER awah PASSWORD '…'` before upgrading.
+
+**Internal receivers named exactly.** Webhooks and integrations reach only
+public addresses, checked at every request and pinned to the address that was
+checked. When the receiver is internal — the system you integrate, on the same
+Docker network — name it as an exact `host:port`:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+No wildcards, no CIDR; the same host on another port is refused, and
+`media.url` never reaches private addresses whatever this says (send internal
+files as base64). `ALLOW_PRIVATE_INTEGRATION_TARGETS=true` opened every private
+address; production refuses to boot with it.
 
 **`ALLOW_OPEN_REGISTRATION` shut once setup is done.** It is on by default, and
 it has to be: without it the setup screen refuses the only organization anyone
@@ -165,6 +184,39 @@ AWAH_IMAGE=ghcr.io/leoberchielli/awah:1.0.0
 `GET /health` returns the version and the commit that are running, so there is no
 doubt about what is live.
 
+**Upgrading across migrations 0009–0013 (security release).** These change
+the unique keys the code writes against, so for this one upgrade:
+
+1. **Stop every replica before `migrate` runs.** An older replica still running
+   after 0009/0012 writes with `ON CONFLICT` on keys that no longer exist and
+   fails with `42P10` — every inbound message and every send it handles is
+   lost until it is replaced. Rolling updates do not apply here.
+2. **Plan a maintenance window on large databases.** 0009 builds two unique
+   indexes and one plain index on `messages` and backfills `from_jid`; 0010
+   updates `messages` too. Both lock the table while they run.
+3. **0010 does not undo what the old bug already did.** Before it, a
+   redelivered copy could bring back the media descriptor of a message whose
+   content retention had erased, with no expiry. The migration cannot tell
+   such a row apart from one written under "keep forever" (`retention_days =
+   -1`) with certainty, so it does not touch them. For organizations whose
+   retention is not -1, a row with media but no expiry and no body can only
+   come from that bug — this clears them (an org that switched from -1 to a
+   finite retention keeps older rows with no expiry legitimately; exclude it):
+
+```sql
+-- Rows the old purge erased (body gone, expiry cleared) whose media
+-- descriptor a redelivered copy brought back. Review the count first.
+SELECT count(*) FROM messages m JOIN orgs o ON o.id = m.org_id
+WHERE m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+
+UPDATE messages m SET media_ref = NULL, media_file_name = NULL,
+       content_purged_at = coalesce(m.content_purged_at, now())
+FROM orgs o
+WHERE o.id = m.org_id AND m.media_ref IS NOT NULL AND m.content_expires_at IS NULL
+  AND m.body IS NULL AND m.direction = 'inbound' AND o.retention_days >= 0;
+```
+
 With multiple replicas, update one at a time. While one restarts, the lease on
 its sessions expires in 15 s and another takes over — the window is the same one
 as a failover.
@@ -182,6 +234,52 @@ gh attestation verify oci://ghcr.io/leoberchielli/awah:1.0.0 --owner leoberchiel
 The attestation proves that image came out of that commit, through that workflow.
 Anyone running a gateway with their own customers' credentials inside it has
 reason enough to check this before deploying.
+
+## Limits per tenant
+
+One organization must not be able to use up what the others need. The send
+slots, the webhook delivery slots and the integration turns follow the same
+three rules:
+
+- **A fixed ceiling per organization** — a share of the node's slots, the same
+  whatever the order in which tenants arrive.
+- **A reserve** — a share of the slots that only an organization with nothing
+  in flight may take, one item at a time. A session with nothing in flight,
+  in an organization already being served, may take a reserved slot too while
+  more than half of the reserve is free — a new company (session) of a
+  single-tenant installation goes out on the next cycle.
+- **Turns** — the organization with the least in flight goes next, then the
+  one served longest ago; a freed slot does not go back to whoever released
+  it. Within an organization a fresh item goes before a retry, the session
+  with the least in flight goes first, and one full session never hides the
+  others.
+
+For sends and webhooks, "in flight" is read from the database (`sending` /
+`delivering` with a live claim) and the claim runs under an advisory lock, so
+the ceilings hold across replicas; a claim that cannot get the lock within 2 s
+skips the cycle instead of waiting behind a stalled transaction. A newcomer with one item is taken on the
+next cycle while a reserved slot is free. The arithmetic limit: with the
+defaults, about 14 cooperating organizations (4 filling their share of the
+general slots, 10 taking one reserved slot each) can occupy a node's 50 send
+slots; a newcomer then takes the first slot that frees — ahead of every
+organization already served — so its wait is bounded by the deadline of the
+items in flight (`MEDIA_FETCH_TIMEOUT_MS`, `WEBHOOK_TIMEOUT_MS`).
+
+| Variable | Default | What it bounds |
+| --- | --- | --- |
+| `OUTBOX_MAX_CONCURRENT` | 50 | Send slots on the node |
+| `OUTBOX_ORG_SHARE` | 0.2 | Share of those slots one organization may hold, across replicas (10 of 50) |
+| `OUTBOX_RESERVE_SHARE` | 0.2 | Share kept for organizations with nothing in flight (10 of 50) |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Sends one session may have in flight, across replicas |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Downloading a `media.url` at send time; it holds a send slot, so it is short |
+| `WEBHOOK_BATCH_SIZE` | 20 | Webhook delivery slots on the node |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | The same rules for webhook deliveries (4 of 20 each). A single-tenant installation can set `WEBHOOK_ORG_SHARE=1` |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhook subscriptions per organization |
+| `INTEGRATION_MAX_INFLIGHT` | 32 | Calls to the integrations (Chatwoot, Typebot, HTTP) at once on the node |
+| `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 8 | The same, per organization |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Share of the integration turns kept for organizations with nothing in flight |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Calls waiting for a turn. With the queue full, an organization below its fair part still gets in and the newest call of the organization holding the most is dropped; a dropped forward is logged (`integrations busy`) — the message itself is still stored and announced |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Deadline of each call to an integration; caps the HTTP connector's own `timeoutMs`. A retry waits for its backoff without a turn |
 
 ## What to monitor
 

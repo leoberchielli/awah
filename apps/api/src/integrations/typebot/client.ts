@@ -1,3 +1,9 @@
+import {
+  MAX_ANSWER_BYTES,
+  type OutboundOptions,
+  readBodyCapped,
+  safeFetch,
+} from '../../lib/net-guard'
 import type { TypebotConfig } from '../config'
 
 export class TypebotError extends Error {
@@ -64,15 +70,13 @@ export interface FlowTurn {
  * delivery and the risk engine of the gateway underneath.
  */
 export class TypebotClient {
-  private readonly fetchImpl: typeof fetch
   private readonly timeoutMs: number
 
   constructor(
     private readonly config: TypebotConfig,
-    options?: { fetch?: typeof fetch; timeoutMs?: number },
+    private readonly options: OutboundOptions & { timeoutMs?: number } = {},
   ) {
-    this.fetchImpl = options?.fetch ?? fetch
-    this.timeoutMs = options?.timeoutMs ?? 20_000
+    this.timeoutMs = options.timeoutMs ?? 20_000
   }
 
   private async request<T>(path: string, body: unknown): Promise<T> {
@@ -80,24 +84,42 @@ export class TypebotClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const response = await this.fetchImpl(`${this.config.baseUrl}/api/v1${path}`, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'content-type': 'application/json',
-          ...(this.config.apiToken
-            ? { authorization: `Bearer ${this.config.apiToken}` }
-            : undefined),
+      const response = await safeFetch(
+        `${this.config.baseUrl}/api/v1${path}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'content-type': 'application/json',
+            ...(this.config.apiToken
+              ? { authorization: `Bearer ${this.config.apiToken}` }
+              : undefined),
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      })
+        {
+          fetchImpl: this.options.fetch,
+          allowPrivate: this.options.allowPrivate,
+          allowlist: this.options.allowlist,
+          maxBytes: MAX_ANSWER_BYTES,
+          resolve: this.options.resolve,
+          field: 'Typebot address',
+        },
+      )
 
-      const text = await response.text()
+      const text = (await readBodyCapped(response, MAX_ANSWER_BYTES)).toString('utf8')
       const parsed = text ? safeJson(text) : null
 
       if (!response.ok) {
-        const detail = (parsed as { message?: string })?.message ?? text.slice(0, 200)
-        throw new TypebotError(response.status, `Typebot responded ${response.status}: ${detail}`)
+        /*
+         * Status only. The body of the other side's answer may be an internal
+         * page, and this message ends up in lastError, which viewers read.
+         */
+        throw new TypebotError(response.status, `Typebot responded ${response.status}.`)
+      }
+      // A 200 with no JSON object is a broken answer, not an empty turn.
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new TypebotError(response.status, 'Typebot answered without a JSON object.')
       }
 
       return parsed as T

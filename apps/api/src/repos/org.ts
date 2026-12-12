@@ -76,23 +76,51 @@ export class OrgRepository extends TenantRepository {
       })
   }
 
-  async setRole(userId: string, role: Role): Promise<boolean> {
-    const rows = await this.db
-      .update(schema.memberships)
-      .set({ role, updatedAt: new Date() })
-      .where(and(eq(schema.memberships.orgId, this.orgId), eq(schema.memberships.userId, userId)))
-      .returning({ id: schema.memberships.id })
+  /**
+   * Changes or removes a membership without ever leaving the org with no owner.
+   *
+   * Counting owners and then writing, in two statements, let two concurrent
+   * requests each see "two owners left" and each remove one. Here the owner
+   * rows are locked first, so the second request waits, sees the first one's
+   * result and is refused.
+   *
+   * `role: null` removes the member. Returns the previous role, or null when
+   * the user was not a member.
+   */
+  async changeMembership(
+    userId: string,
+    role: Role | null,
+  ): Promise<{ previous: Role | null; refused: 'last_owner' | null }> {
+    return this.db.transaction(async (tx) => {
+      const owners = await tx
+        .select({ userId: schema.memberships.userId })
+        .from(schema.memberships)
+        .where(and(eq(schema.memberships.orgId, this.orgId), eq(schema.memberships.role, 'owner')))
+        .for('update')
 
-    return rows.length > 0
-  }
+      const [member] = await tx
+        .select({ role: schema.memberships.role })
+        .from(schema.memberships)
+        .where(and(eq(schema.memberships.orgId, this.orgId), eq(schema.memberships.userId, userId)))
+        .for('update')
+      if (!member) return { previous: null, refused: null }
 
-  async removeMember(userId: string): Promise<boolean> {
-    const rows = await this.db
-      .delete(schema.memberships)
-      .where(and(eq(schema.memberships.orgId, this.orgId), eq(schema.memberships.userId, userId)))
-      .returning({ id: schema.memberships.id })
+      const losesOwner = member.role === 'owner' && role !== 'owner'
+      if (losesOwner && owners.length <= 1) {
+        return { previous: member.role as Role, refused: 'last_owner' }
+      }
 
-    return rows.length > 0
+      const where = and(
+        eq(schema.memberships.orgId, this.orgId),
+        eq(schema.memberships.userId, userId),
+      )
+      if (role === null) {
+        await tx.delete(schema.memberships).where(where)
+      } else {
+        await tx.update(schema.memberships).set({ role, updatedAt: new Date() }).where(where)
+      }
+      return { previous: member.role as Role, refused: null }
+    })
   }
 
   /**

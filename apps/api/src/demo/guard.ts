@@ -32,20 +32,27 @@ export function demoRefusalFor(request: FastifyRequest): string | null {
   const method = request.method.toUpperCase()
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return null
 
-  const path = (request.url.split('?')[0] ?? request.url).replace(/\/+$/, '')
+  /*
+   * The route that is going to run and its decoded parameters — never the raw
+   * URL. The router decodes `%73essions` into `sessions` and the uuid params
+   * accept either case, so a string comparison on `request.url` and the
+   * handler disagreed about which resource was being touched.
+   */
+  const route = request.routeOptions?.url
+  const params = (request.params ?? {}) as Record<string, unknown>
 
-  if (path === '/v1/org' && method === 'DELETE') {
+  if (route === '/v1/org' && method === 'DELETE') {
     return 'This is a public demo: the demo organization cannot be deleted. Everything else is yours to change — it goes back to this state on the next reset.'
   }
 
-  if (path.startsWith('/v1/org/members/')) {
-    const userId = path.slice('/v1/org/members/'.length)
-    if (userId === DEMO_USER_ID) {
-      return 'This is a public demo: the published admin account cannot be changed or removed. It is the credential on the login screen, and the next visitor needs it to work.'
-    }
+  if (
+    route === '/v1/org/members/:userId' &&
+    String(params.userId ?? '').toLowerCase() === DEMO_USER_ID.toLowerCase()
+  ) {
+    return 'This is a public demo: the published admin account cannot be changed or removed. It is the credential on the login screen, and the next visitor needs it to work.'
   }
 
-  if (path === '/v1/sessions' && method === 'POST') {
+  if (route === '/v1/sessions' && method === 'POST') {
     /*
      * `engine` defaults to `baileys` in the route's schema, so an omitted field
      * is a real number too — the comparison is against `simulator` and never
@@ -57,7 +64,7 @@ export function demoRefusalFor(request: FastifyRequest): string | null {
     }
   }
 
-  if (path.startsWith('/v1/sessions/') && path.endsWith('/credentials')) {
+  if (route === '/v1/sessions/:id/credentials') {
     return 'This is a public demo and it only runs the simulator engine, which has no credentials to store.'
   }
 

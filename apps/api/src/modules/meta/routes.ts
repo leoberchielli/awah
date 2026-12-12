@@ -5,8 +5,9 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { mapStatus } from '../../engines/baileys/mapping'
 import { loadCloudApiCredentials } from '../../engines/cloud-api/credentials'
+import { safeEqual } from '../../lib/crypto'
 import { forbidden, notFound } from '../../lib/errors'
-import { recordMessage, recordStatus } from '../../messaging/persistence'
+import { announceOnce, recordMessage, recordStatus } from '../../messaging/persistence'
 import { emitWebhook } from '../../webhooks/emit'
 
 /**
@@ -57,7 +58,7 @@ export async function metaRoutes(app: FastifyInstance) {
       const query = request.query
       if (
         query['hub.mode'] !== 'subscribe' ||
-        query['hub.verify_token'] !== credentials.verifyToken
+        !safeEqual(query['hub.verify_token'] ?? '', credentials.verifyToken)
       ) {
         throw forbidden('Invalid verification token.')
       }
@@ -118,7 +119,13 @@ export async function metaRoutes(app: FastifyInstance) {
       }
 
       // Answer first, process after. Our error must not become a Meta redelivery.
-      void processEvent(app, session.orgId, sessionId, request.body).catch((error) => {
+      void processEvent(
+        app,
+        session.orgId,
+        sessionId,
+        credentials.phoneNumberId,
+        request.body,
+      ).catch((error) => {
         app.log.error({ err: error, sessionId }, 'failed to process Meta event')
       })
 
@@ -147,6 +154,7 @@ interface MetaEnvelope {
   entry?: Array<{
     changes?: Array<{
       value?: {
+        metadata?: { phone_number_id?: string; display_phone_number?: string }
         messages?: Array<{
           id?: string
           from?: string
@@ -179,6 +187,7 @@ async function processEvent(
   app: FastifyInstance,
   orgId: string,
   sessionId: string,
+  phoneNumberId: string,
   payload: unknown,
 ): Promise<void> {
   const envelope = payload as MetaEnvelope
@@ -187,6 +196,18 @@ async function processEvent(
     for (const change of input.changes ?? []) {
       const value = change.value
       if (!value) continue
+
+      /*
+       * The signature proves the event came from this Meta App, and an app
+       * can serve several numbers — configured here as different sessions,
+       * possibly in different orgs. Only the number this session is bound to
+       * counts; anything else would land one number's customers in another
+       * session's org and webhooks.
+       */
+      if (value.metadata?.phone_number_id !== phoneNumberId) {
+        app.log.warn({ sessionId }, 'Meta event for another phone number ignored')
+        continue
+      }
 
       for (const message of value.messages ?? []) {
         if (!message.id || !message.from) continue
@@ -198,7 +219,7 @@ async function processEvent(
           message.document?.filename ??
           null
 
-        await recordMessage(app.db, app.retention, {
+        const recorded = await recordMessage(app.db, app.retention, {
           orgId,
           sessionId,
           chatId: message.from,
@@ -211,22 +232,27 @@ async function processEvent(
           occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date(),
         })
 
-        app.metrics.messagesReceived.inc({ session: sessionId })
+        // Announced once, like the Baileys path: Meta redelivers and replays,
+        // and copies can arrive at the same moment.
+        if (!recorded || recorded.announcedAt) continue
 
-        await emitWebhook(app.db, {
-          orgId,
-          sessionId,
-          event: 'message.received',
-          data: {
+        const announced = await announceOnce(app.db, recorded.id, (tx) =>
+          emitWebhook(tx, {
+            orgId,
             sessionId,
-            messageId: message.id,
-            chatId: message.from,
-            from: message.from,
-            type: translateType(message.type),
-            body: content,
-            timestamp: new Date().toISOString(),
-          },
-        })
+            event: 'message.received',
+            data: {
+              sessionId,
+              messageId: message.id,
+              chatId: message.from,
+              from: message.from,
+              type: translateType(message.type),
+              body: content,
+              timestamp: new Date().toISOString(),
+            },
+          }),
+        )
+        if (announced) app.metrics.messagesReceived.inc({ session: sessionId })
       }
 
       for (const status of value.statuses ?? []) {
@@ -238,6 +264,7 @@ async function processEvent(
         const advanced = await recordStatus(app.db, {
           orgId,
           sessionId,
+          chatId: null,
           engineMessageId: status.id,
           status: mapped,
           occurredAt: status.timestamp ? new Date(Number(status.timestamp) * 1000) : new Date(),

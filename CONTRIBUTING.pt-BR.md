@@ -24,7 +24,7 @@ pnpm install
 ```
 
 ```bash
-docker compose up -d postgres redis
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
 Para rodar a pilha inteira a partir do seu código, e não da imagem publicada:

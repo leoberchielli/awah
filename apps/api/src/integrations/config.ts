@@ -1,4 +1,4 @@
-import { and, type Database, eq, type IntegrationKind, schema } from '@awah/db'
+import { and, type Database, eq, type IntegrationKind, type SQL, schema } from '@awah/db'
 import { z } from 'zod'
 import { decrypt, encrypt } from '../lib/crypto'
 import { badRequest } from '../lib/errors'
@@ -77,7 +77,7 @@ export const httpConfigSchema = z.object({
    */
   secret: z.string().min(16).optional(),
   /** Fixed headers. This is where the other side's auth token goes. */
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   /**
    * Wait cap. It sits on the message path, so it is short on purpose: a
    * platform that takes 30 s to answer delays the whole queue for that
@@ -235,8 +235,16 @@ export async function loadActiveIntegrations(
   return loaded
 }
 
-export async function listIntegrations(db: Database, orgId: string): Promise<IntegrationRow[]> {
-  return db.select(COLUMNS).from(schema.integrations).where(eq(schema.integrations.orgId, orgId))
+export async function listIntegrations(
+  db: Database,
+  orgId: string,
+  /** Extra condition, e.g. the caller's session scope. */
+  within?: SQL,
+): Promise<IntegrationRow[]> {
+  return db
+    .select(COLUMNS)
+    .from(schema.integrations)
+    .where(and(eq(schema.integrations.orgId, orgId), within))
 }
 
 export async function findIntegrationById(
@@ -263,10 +271,15 @@ export async function findIntegrationById(
   }
 }
 
-export async function deleteIntegration(db: Database, orgId: string, id: string): Promise<boolean> {
+export async function deleteIntegration(
+  db: Database,
+  orgId: string,
+  id: string,
+  within?: SQL,
+): Promise<boolean> {
   const removed = await db
     .delete(schema.integrations)
-    .where(and(eq(schema.integrations.id, id), eq(schema.integrations.orgId, orgId)))
+    .where(and(eq(schema.integrations.id, id), eq(schema.integrations.orgId, orgId), within))
     .returning({ id: schema.integrations.id })
 
   return removed.length > 0

@@ -1,16 +1,20 @@
-import { type AwahOptions, HttpClient } from './http'
+import { type AwahOptions, type BinaryResponse, HttpClient } from './http'
 import type {
   CloudApiCredentials,
   Engine,
   EngineInfo,
   EnqueuedMessage,
+  GroupSummary,
   KpiBusiness,
   KpiDelivery,
   KpiRisk,
   KpiSessions,
   KpiWindow,
+  MessageContent,
+  NumberCheck,
   OutboxMessage,
   OutboxStatus,
+  RedeliveryResult,
   RiskSnapshot,
   Session,
   SessionEvent,
@@ -30,6 +34,13 @@ export interface SendText {
    * Bypasses the risk engine. It is still recorded in `risk_events` like any
    * other decision, and the responsibility moves to the caller.
    */
+  bypassRisk?: boolean
+}
+
+export interface SendContent {
+  chatId: string
+  content: MessageContent
+  clientMessageId?: string
   bypassRisk?: boolean
 }
 
@@ -131,12 +142,99 @@ class MessagesResource {
     })
   }
 
-  list(sessionId: string, options?: { limit?: number; chatId?: string }): Promise<unknown> {
+  /**
+   * Queues any kind of content: media, location, contact, reply, reaction,
+   * edit or deletion. Same 202 and the same idempotency as `sendText`.
+   */
+  send(sessionId: string, input: SendContent): Promise<EnqueuedMessage> {
+    const { bypassRisk, clientMessageId, ...rest } = input
+
+    return this.http.request({
+      method: 'POST',
+      path: `/v1/sessions/${sessionId}/messages`,
+      body: { ...rest, clientMessageId: clientMessageId ?? newKey() },
+      idempotente: true,
+      headers: bypassRisk ? { 'x-awah-bypass-risk': 'true' } : undefined,
+    })
+  }
+
+  /** Message history across the organization, newest first. */
+  list(options?: {
+    sessionId?: string
+    chatId?: string
+    fromPhone?: string
+    direction?: 'inbound' | 'outbound'
+    since?: string
+    until?: string
+    limit?: number
+  }): Promise<{ messages: unknown[] }> {
+    return this.http.request({ method: 'GET', path: '/v1/messages', query: { ...options } })
+  }
+
+  /** The photo, video, audio, document or sticker of a received message. */
+  downloadMedia(sessionId: string, messageId: string): Promise<BinaryResponse> {
     return this.http.request({
       method: 'GET',
-      path: `/v1/sessions/${sessionId}/messages`,
-      query: { limit: options?.limit, chatId: options?.chatId },
+      path: `/v1/sessions/${sessionId}/messages/${encodeURIComponent(messageId)}/media`,
+      binary: true,
     })
+  }
+
+  /**
+   * Fires `message.received` again for messages in a window — by default only
+   * those never announced. The recovery step after an outage.
+   */
+  redeliver(
+    sessionId: string,
+    input: {
+      since: string
+      until?: string
+      chatId?: string
+      fromPhone?: string
+      onlyUnannounced?: boolean
+      dryRun?: boolean
+      limit?: number
+    },
+  ): Promise<RedeliveryResult> {
+    return this.http.request({
+      method: 'POST',
+      path: `/v1/sessions/${sessionId}/messages/redeliver`,
+      body: input,
+    })
+  }
+
+  /** Read receipts. Without ids, the last 50 received messages of the chat. */
+  markRead(sessionId: string, chatId: string, messageIds?: string[]): Promise<{ marked: number }> {
+    return this.http.request({
+      method: 'POST',
+      path: `/v1/sessions/${sessionId}/chats/${encodeURIComponent(chatId)}/read`,
+      body: messageIds ? { messageIds } : {},
+      idempotente: true,
+    })
+  }
+}
+
+class ContactsResource {
+  constructor(private readonly http: HttpClient) {}
+
+  /** Which numbers have WhatsApp. Check before a first send. */
+  check(sessionId: string, phones: string[]): Promise<{ results: NumberCheck[] }> {
+    return this.http.request({
+      method: 'GET',
+      path: `/v1/sessions/${sessionId}/contacts/check`,
+      query: { phones: phones.join(',') },
+    })
+  }
+
+  picture(sessionId: string, jid: string): Promise<{ url: string | null }> {
+    return this.http.request({
+      method: 'GET',
+      path: `/v1/sessions/${sessionId}/contacts/${encodeURIComponent(jid)}/picture`,
+    })
+  }
+
+  groups(sessionId: string): Promise<{ groups: GroupSummary[] }> {
+    return this.http.request({ method: 'GET', path: `/v1/sessions/${sessionId}/groups` })
   }
 }
 
@@ -273,6 +371,7 @@ class KpiResource {
 export class Awah {
   readonly sessions: SessionsResource
   readonly messages: MessagesResource
+  readonly contacts: ContactsResource
   readonly outbox: OutboxResource
   readonly webhooks: WebhooksResource
   readonly risk: RiskResource
@@ -285,6 +384,7 @@ export class Awah {
 
     this.sessions = new SessionsResource(this.http)
     this.messages = new MessagesResource(this.http)
+    this.contacts = new ContactsResource(this.http)
     this.outbox = new OutboxResource(this.http)
     this.webhooks = new WebhooksResource(this.http)
     this.risk = new RiskResource(this.http)

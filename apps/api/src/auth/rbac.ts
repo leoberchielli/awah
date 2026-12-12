@@ -37,6 +37,8 @@ export const PERMISSIONS = {
 
   'message:read': 'viewer',
   'message:send': 'operator',
+  /** Skipping the risk engine (`x-awah-bypass-risk`): it also skips the per-tenant pacing. */
+  'message:bypass_risk': 'admin',
 
   'webhook:read': 'viewer',
   'webhook:write': 'admin',

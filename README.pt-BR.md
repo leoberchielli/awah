@@ -25,11 +25,19 @@ número"**.
 
 ```bash
 curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose.yml
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
 docker compose up -d
 ```
 
-Depois abra `http://localhost:2900`. Não há arquivo de configuração para
-escrever nem curl para rodar: o painel conduz a primeira organização, o primeiro
+O `.env` guarda segredos gerados na sua máquina — o compose não traz nenhum
+próprio, então nada publicado neste repositório protege os seus dados. Depois
+abra `http://localhost:2900`. Não há mais nada para configurar: o painel conduz a primeira organização, o primeiro
 número e a primeira integração.
 
 ![O painel do AWAH: funil de entrega, vazão, decisões do motor de risco e o
@@ -286,6 +294,16 @@ curl -O https://raw.githubusercontent.com/leoberchielli/awah/main/docker-compose
 ```
 
 ```bash
+cat > .env <<EOF
+ENCRYPTION_KEY=$(openssl rand -base64 32)
+COOKIE_SECRET=$(openssl rand -base64 48)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+METRICS_TOKEN=$(openssl rand -hex 24)
+EOF
+```
+
+```bash
 docker compose up -d
 ```
 
@@ -312,7 +330,7 @@ pnpm install
 Suba só as dependências e rode a API no host, com recarga automática:
 
 ```bash
-docker compose up -d postgres redis
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
 ```bash
@@ -512,8 +530,10 @@ Intervalo uniforme produz um padrão regular, que é justamente o que se evita.
 curl -X POST .../messages -H 'x-awah-bypass-risk: true' ...
 ```
 
-Fura a fila sob responsabilidade de quem chamou. Fica registrado em
-`risk_events` como qualquer outra decisão.
+Fura a fila sob responsabilidade de quem chamou. Exige o papel admin
+(permissão `message:bypass_risk`; chave de operador recebe 403), cada uso vai
+para o log com quem pediu e fica registrado em `risk_events` como qualquer
+outra decisão.
 
 `RISK_ENGINE_ENABLED=false` desliga tudo. Só use com número descartável.
 
@@ -676,6 +696,20 @@ injetar mensagens falsas na conta de qualquer cliente. A conferência é HMAC so
 os **bytes crus** do corpo, não sobre o JSON reserializado: reserializar produz
 bytes parecidos, não idênticos, e o HMAC falharia de forma intermitente e
 inexplicável.
+
+### Para onde o gateway entrega
+
+URLs de webhook, endereços de integração e `media.url` só alcançam **endereço
+público**, conferido a cada requisição e com a conexão presa ao endereço
+conferido (sem DNS rebinding, redirect conferido salto a salto). Um receptor
+interno é nomeado como `host:porta` exato:
+
+```bash
+PRIVATE_TARGET_ALLOWLIST=app:3000
+```
+
+O `media.url` nunca alcança endereço privado, com lista ou sem. Detalhes em
+[SECURITY.pt-BR.md](SECURITY.pt-BR.md).
 
 ## Integrações
 
@@ -845,9 +879,29 @@ o balanceador escolhesse o nó.
 | --- | --- | --- |
 | `NODE_ID` | hostname | Identidade da réplica no cluster |
 | `LEASE_TTL_MS` | 15000 | Vida da posse sem renovação |
-| `LEASE_RENEW_MS` | 5000 | Intervalo de renovação |
+| `LEASE_RENEW_MS` | 5000 | Intervalo de renovação; no máximo um terço do `LEASE_TTL_MS` (o boot recusa mais) |
 | `FAILOVER_SCAN_MS` | 10000 | Varredura de sessões órfãs |
 | `COMMAND_TIMEOUT_MS` | 10000 | Espera por resposta de outro nó |
+
+**Limites por tenant.** Uma organização não esgota as vagas de envio, de
+webhook nem as chamadas às integrações de que as outras precisam. As vagas de
+envio, de webhook e as vezes nas integrações têm fração fixa por organização,
+reserva para organizações sem nada em andamento, e a organização atendida há
+mais tempo vai primeiro.
+
+| Variável | Padrão | O que limita |
+| --- | --- | --- |
+| `OUTBOX_ORG_SHARE` / `OUTBOX_RESERVE_SHARE` | 0.2 / 0.2 | Fração das vagas de envio que uma organização pode ocupar (somando réplicas) / reservada a organizações sem nada em andamento |
+| `OUTBOX_MAX_INFLIGHT_PER_SESSION` | 10 | Envios em andamento por sessão |
+| `WEBHOOK_ORG_SHARE` / `WEBHOOK_RESERVE_SHARE` | 0.2 / 0.2 | O mesmo para entregas de webhook |
+| `INTEGRATION_RESERVE_SHARE` | 0.2 | Vezes nas integrações reservadas a organizações sem nada em andamento |
+| `MEDIA_FETCH_TIMEOUT_MS` | 15000 | Download de um `media.url` no envio |
+| `WEBHOOK_MAX_PER_ORG` | 25 | Webhooks cadastrados por organização |
+| `INTEGRATION_MAX_INFLIGHT` / `INTEGRATION_MAX_INFLIGHT_PER_ORG` | 32 / 8 | Chamadas às integrações em mensagens recebidas, nó / organização |
+| `INTEGRATION_QUEUE_MAX` / `INTEGRATION_QUEUE_MAX_PER_ORG` | 1000 / 100 | Mensagens esperando a vez nas integrações; além disso o encaminhamento é descartado e registrado no log |
+| `INTEGRATION_TIMEOUT_MS` | 10000 | Prazo de cada chamada a uma integração |
+
+Detalhes em [docs/production.pt-BR.md](docs/production.pt-BR.md#limites-por-tenant).
 
 ## Arquitetura
 

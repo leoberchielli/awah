@@ -1,12 +1,14 @@
-import { and, desc, eq, schema } from '@awah/db'
+import { and, desc, eq, type SQL, schema, sql } from '@awah/db'
 import type { FastifyInstance } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
-import { requireAuth } from '../../auth/plugin'
+import { type AuthContext, requireAuth } from '../../auth/plugin'
+import { coversAll } from '../../auth/scope'
 import { randomToken } from '../../lib/crypto'
-import { notFound } from '../../lib/errors'
-import { assertPublicTarget } from '../../lib/net-guard'
+import { conflict, forbidden, notFound } from '../../lib/errors'
+import { assertPublicTarget, targetPolicy } from '../../lib/net-guard'
 import { replayDeadDeliveries, WEBHOOK_EVENTS } from '../../webhooks/emit'
+import { sealWebhookSecret } from '../../webhooks/secret'
 
 const webhookSchema = z.object({
   id: z.string(),
@@ -19,8 +21,32 @@ const webhookSchema = z.object({
 
 const eventField = z.enum([...WEBHOOK_EVENTS, '*'])
 
+/**
+ * The subscriptions a key limited to some sessions may see and manage: those
+ * scoped to sessions it reaches, all of them. A subscription with no scope
+ * observes every session of the org, so it is out of reach for such a key.
+ */
+function visibleWebhooks(auth: AuthContext): SQL | undefined {
+  if (!auth.sessionScope) return undefined
+  if (auth.sessionScope.length === 0) return sql`false`
+  const ids = sql.join(
+    auth.sessionScope.map((id) => sql`${id}::uuid`),
+    sql`, `,
+  )
+  return sql`(${schema.webhooks.sessionScope} IS NOT NULL AND ${schema.webhooks.sessionScope} <@ ARRAY[${ids}]::uuid[])`
+}
+
+function assertSubscribable(auth: AuthContext, wanted: string[] | null | undefined): void {
+  if (!coversAll(auth, wanted ?? null)) {
+    throw forbidden(
+      'A key limited to some sessions can only subscribe to those sessions: set sessionScope within its own.',
+    )
+  }
+}
+
 export async function webhookRoutes(app: FastifyInstance) {
   const route = app.withTypeProvider<ZodTypeProvider>()
+  const encryptionKey = Buffer.from(app.env.ENCRYPTION_KEY, 'base64')
 
   route.get(
     '/v1/webhooks',
@@ -45,7 +71,7 @@ export async function webhookRoutes(app: FastifyInstance) {
           createdAt: schema.webhooks.createdAt,
         })
         .from(schema.webhooks)
-        .where(eq(schema.webhooks.orgId, auth.orgId))
+        .where(and(eq(schema.webhooks.orgId, auth.orgId), visibleWebhooks(auth)))
         .orderBy(desc(schema.webhooks.createdAt))
 
       return { webhooks }
@@ -71,28 +97,42 @@ export async function webhookRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      await assertPublicTarget(request.body.url, {
-        allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-      })
+      assertSubscribable(auth, request.body.sessionScope)
+      await assertPublicTarget(request.body.url, targetPolicy(app.env))
       const secret = randomToken(32)
 
-      const [webhook] = await app.db
-        .insert(schema.webhooks)
-        .values({
-          orgId: auth.orgId,
-          url: request.body.url,
-          secret,
-          events: request.body.events,
-          sessionScope: request.body.sessionScope ?? null,
-        })
-        .returning({
-          id: schema.webhooks.id,
-          url: schema.webhooks.url,
-          events: schema.webhooks.events,
-          sessionScope: schema.webhooks.sessionScope,
-          active: schema.webhooks.active,
-          createdAt: schema.webhooks.createdAt,
-        })
+      const [webhook] = await app.db.transaction(async (tx) => {
+        // Counted under a lock per organization, so two creations at once cannot both fit.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`webhooks:${auth.orgId}`}, 0))`,
+        )
+        const [existing] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(schema.webhooks)
+          .where(eq(schema.webhooks.orgId, auth.orgId))
+        if ((existing?.count ?? 0) >= app.env.WEBHOOK_MAX_PER_ORG) {
+          throw conflict(
+            `This organization already has ${app.env.WEBHOOK_MAX_PER_ORG} webhooks, the limit. Remove one before adding another.`,
+          )
+        }
+        return tx
+          .insert(schema.webhooks)
+          .values({
+            orgId: auth.orgId,
+            url: request.body.url,
+            secret: sealWebhookSecret(secret, encryptionKey),
+            events: request.body.events,
+            sessionScope: request.body.sessionScope ?? null,
+          })
+          .returning({
+            id: schema.webhooks.id,
+            url: schema.webhooks.url,
+            events: schema.webhooks.events,
+            sessionScope: schema.webhooks.sessionScope,
+            active: schema.webhooks.active,
+            createdAt: schema.webhooks.createdAt,
+          })
+      })
 
       if (!webhook) throw new Error('failed to create webhook')
       return reply.code(201).send({ webhook, secret })
@@ -118,19 +158,24 @@ export async function webhookRoutes(app: FastifyInstance) {
     },
     async (request) => {
       const auth = requireAuth(request)
+      if (request.body.sessionScope !== undefined) {
+        assertSubscribable(auth, request.body.sessionScope)
+      }
       // A subscription that starts public and is edited to point inside would
       // walk straight past a check that only ran on creation.
       if (request.body.url) {
-        await assertPublicTarget(request.body.url, {
-          allowPrivate: app.env.ALLOW_PRIVATE_INTEGRATION_TARGETS,
-        })
+        await assertPublicTarget(request.body.url, targetPolicy(app.env))
       }
 
       const [updated] = await app.db
         .update(schema.webhooks)
         .set({ ...request.body, updatedAt: new Date() })
         .where(
-          and(eq(schema.webhooks.id, request.params.id), eq(schema.webhooks.orgId, auth.orgId)),
+          and(
+            eq(schema.webhooks.id, request.params.id),
+            eq(schema.webhooks.orgId, auth.orgId),
+            visibleWebhooks(auth),
+          ),
         )
         .returning({
           id: schema.webhooks.id,
@@ -162,7 +207,11 @@ export async function webhookRoutes(app: FastifyInstance) {
       const rows = await app.db
         .delete(schema.webhooks)
         .where(
-          and(eq(schema.webhooks.id, request.params.id), eq(schema.webhooks.orgId, auth.orgId)),
+          and(
+            eq(schema.webhooks.id, request.params.id),
+            eq(schema.webhooks.orgId, auth.orgId),
+            visibleWebhooks(auth),
+          ),
         )
         .returning({ id: schema.webhooks.id })
 
@@ -205,6 +254,12 @@ export async function webhookRoutes(app: FastifyInstance) {
     async (request) => {
       const auth = requireAuth(request)
       const conditions = [eq(schema.webhookDeliveries.orgId, auth.orgId)]
+      const visible = visibleWebhooks(auth)
+      if (visible) {
+        conditions.push(
+          sql`${schema.webhookDeliveries.webhookId} IN (SELECT id FROM webhooks WHERE ${visible})`,
+        )
+      }
       if (request.query.status) {
         conditions.push(eq(schema.webhookDeliveries.status, request.query.status))
       }
@@ -248,7 +303,13 @@ export async function webhookRoutes(app: FastifyInstance) {
     },
     async (request, reply) => {
       const auth = requireAuth(request)
-      const replayed = await replayDeadDeliveries(app.db, auth.orgId, request.body?.ids)
+      const visible = visibleWebhooks(auth)
+      const replayed = await replayDeadDeliveries(
+        app.db,
+        auth.orgId,
+        request.body?.ids,
+        visible ? sql`webhook_id IN (SELECT id FROM webhooks WHERE ${visible})` : undefined,
+      )
       return reply.code(202).send({ replayed })
     },
   )

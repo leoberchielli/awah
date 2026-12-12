@@ -24,7 +24,7 @@ pnpm install
 ```
 
 ```bash
-docker compose up -d postgres redis
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
 To run the whole stack from your code instead of the published image:

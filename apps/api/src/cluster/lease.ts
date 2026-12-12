@@ -75,6 +75,11 @@ export class SessionLease {
     await this.redis.eval(RELEASE_SCRIPT, 1, this.key(sessionId), this.nodeId)
   }
 
+  /** How long a lease lives without a renewal. */
+  get ttl(): number {
+    return this.ttlMs
+  }
+
   async owner(sessionId: string): Promise<string | null> {
     return this.redis.get(this.key(sessionId))
   }

@@ -58,7 +58,14 @@ ENV AWAH_REVISION=${AWAH_REVISION}
 # Explicit: the process runs from /app, and the panel sits next to the bundle.
 ENV DASHBOARD_DIR=/app/apps/api/public
 
-RUN apk add --no-cache tini
+# tini as PID 1. npm, npx and corepack come with the base image but nothing
+# runs them at run time (the API and the migration start with `node`), and the
+# npm bundle carries its own dependency tree with known advisories: removing it
+# takes that tree out of the image and out of the attack surface.
+RUN apk add --no-cache tini \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/pnpm /usr/local/bin/pnpx /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=prod-deps /app/apps/api/node_modules ./apps/api/node_modules

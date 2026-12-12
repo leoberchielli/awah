@@ -6,8 +6,10 @@ coverage
 **/coverage
 .git
 .github
-.env
-.env.*
+# Anywhere in the tree, not only at the root: an apps/api/.env would otherwise
+# reach the build stage.
+**/.env
+**/.env.*
 !.env.example
 *.log
 .docker-data

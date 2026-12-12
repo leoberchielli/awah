@@ -3,6 +3,9 @@ import { ChatwootClient, ChatwootError } from '../src/integrations/chatwoot/clie
 import { chatwootConfigSchema, typebotConfigSchema } from '../src/integrations/config'
 import { deriveFromLink, TypebotClient, TypebotError } from '../src/integrations/typebot/client'
 
+/** Every test host resolves to a public address, so the outbound guard lets it through. */
+const publicDns = async () => ['93.184.216.34']
+
 function response(body: unknown, status = 200): Response {
   const withoutBody = status === 204 || status === 304
   return new Response(withoutBody ? null : JSON.stringify(body), {
@@ -48,7 +51,10 @@ describe('Chatwoot client', () => {
       return response({ name: 'WhatsApp', channel_type: 'Channel::Api' })
     })
 
-    await new ChatwootClient(CHATWOOT, { fetch: fetchImpl as unknown as typeof fetch }).verify()
+    await new ChatwootClient(CHATWOOT, {
+      fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
+    }).verify()
 
     expect(calls[0]?.url).toBe('https://chat.example.com/api/v1/accounts/1/inboxes/7')
     const headers = calls[0]?.init?.headers as Record<string, string>
@@ -61,6 +67,7 @@ describe('Chatwoot client', () => {
     )
     const info = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).verify()
 
     expect(info.channelType).toBe('Channel::WebWidget')
@@ -89,6 +96,7 @@ describe('Chatwoot client', () => {
 
     const contact = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).ensureContact({ identifier: '5511999999999', phoneNumber: '+5511999999999', name: 'X' })
 
     expect(contact).toEqual({ contactId: 42, sourceId: 'do-whatsapp' })
@@ -117,6 +125,7 @@ describe('Chatwoot client', () => {
 
     const contact = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).ensureContact({ identifier: '5511999999999', phoneNumber: '+5511999999999', name: 'X' })
 
     expect(contact.sourceId).toBe('novo')
@@ -136,6 +145,7 @@ describe('Chatwoot client', () => {
 
     const contact = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).ensureContact({ identifier: '5511999999999', phoneNumber: '+5511999999999', name: 'X' })
 
     expect(contact.contactId).toBe(5)
@@ -150,6 +160,7 @@ describe('Chatwoot client', () => {
 
     await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).buildIncomingMessage({
       conversationId: '12',
       content: 'hi',
@@ -191,6 +202,7 @@ describe('Typebot client', () => {
 
     const turn = await new TypebotClient(TYPEBOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).start('hi')
 
     expect(turn.texts).toEqual(['Hello! How are you?\nHow can I help?'])
@@ -209,6 +221,7 @@ describe('Typebot client', () => {
 
     const turn = await new TypebotClient(TYPEBOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).start()
 
     expect(turn.awaitingReply).toBe(false)
@@ -225,6 +238,7 @@ describe('Typebot client', () => {
 
     const turn = await new TypebotClient(TYPEBOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).start()
 
     expect(turn.texts).toEqual(['https://example.com/photo.png'])
@@ -237,6 +251,7 @@ describe('Typebot client', () => {
 
     const turn = await new TypebotClient(TYPEBOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).start()
 
     expect(turn.texts).toEqual([])
@@ -258,12 +273,15 @@ describe('Typebot client', () => {
       return response({ sessionId: 's', messages: [] })
     })
 
-    await new TypebotClient(TYPEBOT, { fetch: fetchImpl as unknown as typeof fetch }).start()
+    await new TypebotClient(TYPEBOT, {
+      fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
+    }).start()
     expect(withoutToken[0]?.authorization).toBeUndefined()
 
     await new TypebotClient(
       { ...TYPEBOT, apiToken: 'token-do-typebot' },
-      { fetch: fetchImpl as unknown as typeof fetch },
+      { fetch: fetchImpl as unknown as typeof fetch, resolve: publicDns },
     ).start()
     expect(withoutToken[1]?.authorization).toBe('Bearer token-do-typebot')
   })
@@ -328,6 +346,7 @@ describe('Chatwoot discovery', () => {
 
     const accounts = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).accounts()
 
     // The profile does not live under /accounts/{id} — it is the one absolute path.
@@ -343,6 +362,7 @@ describe('Chatwoot discovery', () => {
 
     const accounts = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).accounts()
 
     expect(accounts).toEqual([{ id: 3, name: 'Conta 3', role: 'agent' }])
@@ -360,6 +380,7 @@ describe('Chatwoot discovery', () => {
 
     const inboxes = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).inboxes()
 
     expect(inboxes).toEqual([
@@ -381,6 +402,7 @@ describe('Chatwoot discovery', () => {
 
     const created = await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).createInboxFor('WhatsApp (AWAH)', 'https://gateway/webhooks/chatwoot/abc/token')
 
     expect(created).toEqual({ id: 12, name: 'WhatsApp (AWAH)' })
@@ -403,6 +425,7 @@ describe('Chatwoot discovery', () => {
 
     await new ChatwootClient(CHATWOOT, {
       fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
     }).setInboxWebhook(7, 'https://gateway/webhooks/chatwoot/abc/token')
 
     expect(calls[0]?.method).toBe('PATCH')
@@ -413,10 +436,65 @@ describe('Chatwoot discovery', () => {
     const fetchImpl = vi.fn(async () => response({ message: 'no permission' }, 403))
 
     await expect(
-      new ChatwootClient(CHATWOOT, { fetch: fetchImpl as unknown as typeof fetch }).createInboxFor(
-        'x',
-        'https://gateway/hook',
-      ),
+      new ChatwootClient(CHATWOOT, {
+        fetch: fetchImpl as unknown as typeof fetch,
+        resolve: publicDns,
+      }).createInboxFor('x', 'https://gateway/hook'),
     ).rejects.toMatchObject({ status: 403, isPermanente: true })
+  })
+})
+
+/**
+ * A redirect is a second address the caller chose. Each client goes through
+ * the guarded fetch, so a 307 into loopback ends the request there instead of
+ * reaching the internal service — with the token attached, for Chatwoot.
+ */
+describe('redirects into the private network', () => {
+  function inwardRedirect() {
+    const requested: string[] = []
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      requested.push(String(url))
+      return new Response(null, { status: 307, headers: { location: 'http://127.0.0.1:2900/' } })
+    })
+    return { requested, fetchImpl: fetchImpl as unknown as typeof fetch }
+  }
+
+  it('the Chatwoot client does not follow', async () => {
+    const { requested, fetchImpl } = inwardRedirect()
+    await expect(
+      new ChatwootClient(CHATWOOT, { fetch: fetchImpl, resolve: publicDns }).accounts(),
+    ).rejects.toThrow('inside this server')
+    expect(requested).toEqual(['https://chat.example.com/api/v1/profile'])
+  })
+
+  it('the Typebot client does not follow', async () => {
+    const { requested, fetchImpl } = inwardRedirect()
+    await expect(
+      new TypebotClient(TYPEBOT, { fetch: fetchImpl, resolve: publicDns }).start(),
+    ).rejects.toThrow('inside this server')
+    expect(requested).toHaveLength(1)
+  })
+
+  it('a stored address that now resolves inward is refused before any request', async () => {
+    const { requested, fetchImpl } = inwardRedirect()
+    await expect(
+      new ChatwootClient(CHATWOOT, {
+        fetch: fetchImpl,
+        resolve: async () => ['10.0.0.9'],
+      }).accounts(),
+    ).rejects.toThrow('inside this server')
+    expect(requested).toEqual([])
+  })
+})
+
+/** A 200 that is not JSON came out as a TypeError on `sessionId`, not as a Typebot failure. */
+describe('a Typebot answer without JSON', () => {
+  it.each(['', 'not json', '[]', 'null'])('is a TypebotError: %j', async (body) => {
+    const fetchImpl = vi.fn(async () => new Response(body, { status: 200 }))
+    const turn = new TypebotClient(TYPEBOT, {
+      fetch: fetchImpl as unknown as typeof fetch,
+      resolve: publicDns,
+    }).start('hi')
+    await expect(turn).rejects.toBeInstanceOf(TypebotError)
   })
 })
