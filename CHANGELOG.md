@@ -291,6 +291,14 @@ migrations 0009–0013 and a maintenance window on large `messages` tables; see
 
 ### Fixed
 
+**A session could fall into an endless reconnection loop.** Engine events were
+matched to a session by id, not by connection. When a slow Redis made the node
+step down and adopt the session again right away, the late close of the old
+socket removed the entry of the new one: the lease expired, the scanner adopted
+again, and the 440 of each replaced socket removed the next entry. It ran at one
+reconnection every 20 seconds until the process restarted. An event now only
+changes the connection it came from.
+
 **An instance that could never be initialized.**
 
 `ALLOW_OPEN_REGISTRATION` defaulted to `false`, and the only thing that turned
