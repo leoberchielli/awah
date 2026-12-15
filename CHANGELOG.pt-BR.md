@@ -291,6 +291,11 @@ réplicas antes das migrações 0009–0013 e janela de manutenção em tabelas
 
 ### Corrigido
 
+**A imagem levava arquivos que nada carrega.** Versões glibc de módulos nativos
+num sistema musl, declarações de tipo, source maps, yarn e os cabeçalhos de C da
+imagem base. Saíram, e o runtime parte de uma imagem vazia para os bytes
+removidos não ficarem numa camada de baixo: de 415 MB para 307 MB em disco.
+
 **Uma sessão podia entrar em loop infinito de reconexão.** Os eventos do motor
 eram casados com a sessão pelo id, não pela conexão. Quando um Redis lento fazia
 o nó soltar a sessão e adotá-la de novo em seguida, o fechamento atrasado do
