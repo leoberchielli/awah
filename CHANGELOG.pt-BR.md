@@ -291,6 +291,14 @@ réplicas antes das migrações 0009–0013 e janela de manutenção em tabelas
 
 ### Corrigido
 
+**Uma sessão podia entrar em loop infinito de reconexão.** Os eventos do motor
+eram casados com a sessão pelo id, não pela conexão. Quando um Redis lento fazia
+o nó soltar a sessão e adotá-la de novo em seguida, o fechamento atrasado do
+socket antigo removia o registro do novo: a posse expirava, o varredor adotava
+outra vez, e o 440 de cada socket substituído removia o registro seguinte. Era
+uma reconexão a cada 20 segundos até o processo reiniciar. Agora um evento só
+altera a conexão de onde veio.
+
 **Instância que nunca conseguia ser inicializada.**
 
 O padrão de `ALLOW_OPEN_REGISTRATION` era `false`, e a única coisa que o ligava
