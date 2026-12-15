@@ -271,7 +271,7 @@ export class SessionManager {
     }
 
     const onEvent = (event: EngineEvent) => {
-      void this.handleEvent(orgId, sessionId, event).catch((error) => {
+      void this.handleEvent(orgId, sessionId, adapter, event).catch((error) => {
         this.deps.logger.error({ err: error, sessionId }, 'failed to handle engine event')
       })
     }
@@ -794,17 +794,38 @@ export class SessionManager {
     return code
   }
 
-  private async handleEvent(orgId: string, sessionId: string, event: EngineEvent): Promise<void> {
+  /**
+   * `source` is the connection the event came from, which is not always the one
+   * running now: a socket the node let go of still reports its own close, and
+   * WhatsApp still sends it a 440 when the next one opens. Looking the session
+   * up by id alone made that late close remove the entry of the new connection.
+   * Nobody renewed its lease, the scanner adopted the session again, and the
+   * 440 of each socket removed the one after it — a reconnection loop with no
+   * way out but a restart.
+   */
+  private async handleEvent(
+    orgId: string,
+    sessionId: string,
+    source: EngineAdapter,
+    event: EngineEvent,
+  ): Promise<void> {
     const repo = this.repo(orgId)
-    const entry = this.running.get(sessionId)
+    const running = this.running.get(sessionId)
+    const entry = running?.adapter === source ? running : undefined
+    /** Asked again after every wait: the session can be adopted meanwhile. */
+    const replaced = () => {
+      const current = this.running.get(sessionId)
+      return current !== undefined && current.adapter !== source
+    }
 
     switch (event.type) {
       case 'qr': {
+        if (!entry) return
         // Published so that any replica can answer the QR query.
         await this.deps.qrCache.publish(sessionId, event.qr)
 
         // The QR is refreshed every few seconds: recording each one would be noise.
-        if (entry && !entry.qrAnnounced) {
+        if (!entry.qrAnnounced) {
           entry.qrAnnounced = true
           await repo.setStatus(sessionId, 'pairing')
           await repo.recordEvent({
@@ -820,16 +841,16 @@ export class SessionManager {
 
       case 'status': {
         if (event.status === 'connected') return // handled in 'paired'
+        if (!entry) return
         await repo.setStatus(sessionId, event.status)
         await this.notifyStatus(orgId, sessionId, { status: event.status })
         return
       }
 
       case 'paired': {
-        if (entry) {
-          entry.attempts = 0
-          entry.qrAnnounced = false
-        }
+        if (!entry) return
+        entry.attempts = 0
+        entry.qrAnnounced = false
 
         // Paired: the code stops being valid.
         await this.deps.qrCache.clear(sessionId)
@@ -900,6 +921,14 @@ export class SessionManager {
       }
 
       case 'closed': {
+        if (replaced()) {
+          this.deps.logger.info(
+            { sessionId, rawCode: event.rawCode },
+            'a replaced connection closed, the current one stays',
+          )
+          return
+        }
+
         await repo.recordEvent({
           sessionId,
           type: event.loggedOut ? 'logged_out' : 'disconnected',
@@ -920,10 +949,10 @@ export class SessionManager {
           cause: event.cause,
           rawCode: event.rawCode,
         })
+        if (replaced()) return
 
         if (event.loggedOut) {
-          this.running.delete(sessionId)
-          if (entry?.timer) clearTimeout(entry.timer)
+          if (entry) this.forget(sessionId, entry)
           await entry?.clearAuth()
           await repo.setStatus(sessionId, 'logged_out', {
             ownerNodeId: null,
@@ -933,18 +962,29 @@ export class SessionManager {
           return
         }
 
-        await repo.setStatus(sessionId, 'disconnected', { lastDisconnectedAt: new Date() })
-
         if (!entry || entry.stopping || !event.shouldReconnect) {
-          this.running.delete(sessionId)
-          await repo.setStatus(sessionId, 'disconnected', { ownerNodeId: null })
+          if (entry) this.forget(sessionId, entry)
+          await repo.setStatus(sessionId, 'disconnected', {
+            ownerNodeId: null,
+            lastDisconnectedAt: new Date(),
+          })
           return
         }
+
+        await repo.setStatus(sessionId, 'disconnected', { lastDisconnectedAt: new Date() })
 
         this.scheduleReconnect(orgId, sessionId, entry, event.rawCode)
         return
       }
     }
+  }
+
+  /** Drops this connection's entry and timers, and never another one's. */
+  private forget(sessionId: string, entry: RunningSession): void {
+    if (entry.timer) clearTimeout(entry.timer)
+    if (entry.leaseTimer) clearInterval(entry.leaseTimer)
+    if (entry.leaseWatch) clearInterval(entry.leaseWatch)
+    if (this.running.get(sessionId) === entry) this.running.delete(sessionId)
   }
 
   private scheduleReconnect(

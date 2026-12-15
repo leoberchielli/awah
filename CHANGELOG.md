@@ -296,6 +296,14 @@ musl system, type declarations, source maps, yarn and the C headers of the base
 image. They are gone, and the runtime starts from an empty image so the removed
 bytes do not stay in a lower layer: 415 MB to 307 MB on disk.
 
+**A session could fall into an endless reconnection loop.** Engine events were
+matched to a session by id, not by connection. When a slow Redis made the node
+step down and adopt the session again right away, the late close of the old
+socket removed the entry of the new one: the lease expired, the scanner adopted
+again, and the 440 of each replaced socket removed the next entry. It ran at one
+reconnection every 20 seconds until the process restarted. An event now only
+changes the connection it came from.
+
 **An instance that could never be initialized.**
 
 `ALLOW_OPEN_REGISTRATION` defaulted to `false`, and the only thing that turned
