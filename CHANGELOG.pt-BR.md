@@ -291,6 +291,11 @@ réplicas antes das migrações 0009–0013 e janela de manutenção em tabelas
 
 ### Corrigido
 
+**A imagem levava arquivos que nada carrega.** Versões glibc de módulos nativos
+num sistema musl, declarações de tipo, source maps, yarn e os cabeçalhos de C da
+imagem base. Saíram, e o runtime parte de uma imagem vazia para os bytes
+removidos não ficarem numa camada de baixo: de 415 MB para 307 MB em disco.
+
 **Instância que nunca conseguia ser inicializada.**
 
 O padrão de `ALLOW_OPEN_REGISTRATION` era `false`, e a única coisa que o ligava

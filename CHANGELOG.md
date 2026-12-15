@@ -291,6 +291,11 @@ migrations 0009–0013 and a maintenance window on large `messages` tables; see
 
 ### Fixed
 
+**The image shipped files nothing loads.** glibc builds of native modules on a
+musl system, type declarations, source maps, yarn and the C headers of the base
+image. They are gone, and the runtime starts from an empty image so the removed
+bytes do not stay in a lower layer: 415 MB to 307 MB on disk.
+
 **An instance that could never be initialized.**
 
 `ALLOW_OPEN_REGISTRATION` defaulted to `false`, and the only thing that turned
