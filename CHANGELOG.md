@@ -291,6 +291,12 @@ migrations 0009–0013 and a maintenance window on large `messages` tables; see
 
 ### Fixed
 
+**The image inherited Alpine flaws that were already fixed.** The
+`node:22-alpine` tag can lag behind Alpine's security fixes: busybox with
+CVE-2026-124747 (high) stayed in it for days after the fix. The image now runs
+`apk upgrade` before copying the system, and a Trivy scan finds nothing high or
+critical.
+
 **The image shipped files nothing loads.** glibc builds of native modules on a
 musl system, type declarations, source maps, yarn and the C headers of the base
 image. They are gone, and the runtime starts from an empty image so the removed

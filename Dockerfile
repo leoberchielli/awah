@@ -47,8 +47,11 @@ RUN find node_modules/.pnpm -type f \
 # npm, npx, corepack, yarn and the C headers come with the base image but
 # nothing runs them at run time (the API and the migration start with `node`),
 # and the npm bundle carries its own dependency tree with known advisories.
+# apk upgrade first: the node:22-alpine tag can lag behind Alpine's security
+# fixes (busybox CVE-2026-124747 shipped in it for days after the fix).
 FROM base AS os-files
-RUN apk add --no-cache tini \
+RUN apk upgrade --no-cache \
+ && apk add --no-cache tini \
  && rm -rf /usr/local/lib/node_modules /usr/local/include /usr/local/share /opt/* \
            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
            /usr/local/bin/pnpm /usr/local/bin/pnpx /usr/local/bin/yarn /usr/local/bin/yarnpkg \
