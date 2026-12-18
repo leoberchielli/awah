@@ -291,6 +291,11 @@ réplicas antes das migrações 0009–0013 e janela de manutenção em tabelas
 
 ### Corrigido
 
+**A imagem herdava falhas do Alpine já corrigidas.** A tag `node:22-alpine` pode
+atrasar as correções de segurança do Alpine: o busybox com a CVE-2026-124747
+(alta) seguia nela dias depois da correção. A imagem agora roda `apk upgrade`
+antes de copiar o sistema, e a varredura do Trivy fica sem achados altos ou críticos.
+
 **A imagem levava arquivos que nada carrega.** Versões glibc de módulos nativos
 num sistema musl, declarações de tipo, source maps, yarn e os cabeçalhos de C da
 imagem base. Saíram, e o runtime parte de uma imagem vazia para os bytes
