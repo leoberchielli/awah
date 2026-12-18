@@ -28,7 +28,7 @@
     "verify:cluster": "node scripts/verify-cluster.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.1.2",
+    "@biomejs/biome": "^2.6.10",
     "typescript": "^5.7.3"
   },
   "pnpm": {
